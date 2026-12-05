@@ -1,0 +1,73 @@
+schema_version: 6
+# The id is the immutable identity used by Antioch sessions.
+id: "terrain-trials-bcb734e6b3a141a097f833097eabdc82"
+name: "terrain-trials"
+# reference_walk.py is an unchanged copy of antioch-examples/isaac-sim-6.0.1/unitree/walk.py
+# (the baseline); terrain_trial.py is the spec-driven Go2 terrain test.
+scenario_paths: ["scenarios"]
+
+services:
+  # The Dockerfile starts FROM an Antioch engine image, which makes this
+  # service the simulator: scenarios, `antioch service exec python`, and Jupyter execute
+  # here. Its resources.gpu names the session's GPU class; an engine service
+  # with no class gets the engine's recommended one. Every other service
+  # shares the session's compute and sees that GPU.
+  sim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    resources:
+      gpu: rtx-pro-6000
+    # Local source under the project root is copied to this path before
+    # every command runs; edits sync while the command is attached.
+    sync:
+      - source: .
+        target: /workspace/project
+        # The scenarios only need scenarios/; the local web app, run store and
+        # tests never go to the GPU machine.
+        exclude: ["app/**", "runs/**", "tests/**", "*.md"]
+    # ports:
+    #   - name: viewer
+    #     port: 8080
+    #     direction: client-to-service
+    # another service reaches sim:8080 directly; bind this named route
+    # with `antioch service ports --bind sim.viewer=127.0.0.1:8080`
+    # `antioch session release` closes the route
+
+  # A supporting service runs beside sim on the same compute and sees
+  # the same GPU. An omitted cpu or memory means no request and no
+  # limit. Profiles activate optional services.
+  # worker:
+  #   image: "ros:jazzy"
+  #   profiles: [debug]
+  #   depends_on:
+  #     sim:
+  #       condition: service_healthy
+  #   resources:
+  #     cpu: 500m
+  #     memory: 512Mi
+  #   ports:
+  #     - name: api
+  #       port: 8080
+  #       protocol: tcp
+  #       direction: client-to-service
+
+# Each suite is the ordered union of its select clauses. A clause runs
+# each matching scenario once with its defaults unless it chooses rows
+# with cases, all_cases or rows; set overrides parameters.
+suites:
+  baseline:
+    description: "Unchanged Antioch Go2 example (flat ground, forward and turn)"
+    select:
+      - paths: ["scenarios/reference_walk.py"]
+        all_cases: true
+  physics:
+    description: "Terrain physics checks on PhysX (the app's engine): every preset"
+    select:
+      - tags: ["physics-physx"]
+        all_cases: true
+  physics-newton:
+    description: "The same checks on Newton, as unitree_walk runs (surface friction is not applied there)"
+    select:
+      - tags: ["physics"]
+        all_cases: true

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terrain Trials</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    {"imports": {"three": "./vendor/three.module.js",
+                 "three/addons/controls/": "./vendor/",
+                 "three/addons/utils/": "./vendor/"}}
+  </script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">◢◤</span>
+      <div>
+        <h1>Terrain Trials</h1>
+        <p>Describe a hostile place. A pretrained Unitree Go2 walks it in Isaac Sim on Antioch.</p>
+      </div>
+    </div>
+    <div class="pills"><span id="pill-openai" class="pill">OpenAI …</span><span id="pill-antioch" class="pill">Antioch …</span></div>
+  </header>
+
+  <main>
+    <section class="col left">
+      <div class="card">
+        <h2>1 · Describe the environment</h2>
+        <textarea id="prompt" rows="4" placeholder="e.g. A wet loading ramp at 14 degrees, then a strip of broken pavement with a loose crate in the way"></textarea>
+        <div class="row">
+          <button id="btn-generate" class="primary">Generate spec</button>
+          <button id="btn-refine" title="Apply the text as a change to the current spec">Modify current</button>
+          <span id="gen-status" class="muted"></span>
+        </div>
+        <div class="chips" id="examples"></div>
+        <div class="chips" id="presets"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between"><h2>2 · Environment spec</h2><span id="spec-hash" class="mono muted"></span></div>
+        <input id="spec-name" class="title-input" placeholder="name">
+        <p id="spec-desc" class="muted small"></p>
+        <div id="spec-errors" class="errors hidden"></div>
+        <div id="spec-warnings" class="warnings"></div>
+
+        <h3>Ground &amp; run</h3>
+        <div class="grid" id="globals"></div>
+        <h3>Velocity command</h3>
+        <div class="grid" id="command"></div>
+        <div id="schedule"></div>
+        <button id="btn-add-change" class="ghost small">+ command change</button>
+
+        <div class="row between"><h3>Features</h3>
+          <div class="row"><select id="new-feature">
+            <option value="ramp">ramp</option><option value="stairs">stairs</option><option value="box">box obstacle</option>
+            <option value="friction_patch">friction patch</option><option value="rough">rough terrain</option></select>
+            <button id="btn-add-feature" class="ghost small">+ add</button></div>
+        </div>
+        <div id="features"></div>
+
+        <details><summary>Raw JSON</summary>
+          <textarea id="spec-json" rows="14" class="mono"></textarea>
+          <button id="btn-apply-json" class="ghost small">Apply JSON</button>
+        </details>
+      </div>
+
+      <div class="card run-card">
+        <button id="btn-run" class="primary big">▶ Run on Antioch</button>
+        <p class="muted small">Submits <span class="mono">terrain_trial</span> to a remote GPU session. Isaac Sim boot + walk usually takes a few minutes.</p>
+      </div>
+    </section>
+
+    <section class="col right">
+      <div class="card viewer-card">
+        <div class="row between"><h2>Environment preview</h2><span class="muted small">drag to orbit · scroll to zoom</span></div>
+        <div id="viewer"></div>
+        <div id="playback" class="playback hidden">
+          <button id="btn-play" class="ghost small">❚❚</button>
+          <input id="scrub" type="range" min="0" max="1" value="0" step="0.02">
+          <span id="scrub-label" class="mono small muted"></span>
+        </div>
+        <p class="muted small">Robot shown: Nemesis's Unitree Go1 model (display only). The simulated robot is Isaac Sim's pretrained Go2; replays move this model along the Go2's recorded telemetry.</p>
+        <div class="legend"><span><i style="background:#d98c40"></i>ramp</span><span><i style="background:#8c99b3"></i>stairs</span><span><i style="background:#bf4d4d"></i>static box</span><span><i style="background:#f2bf33"></i>loose box</span><span><i style="background:#73bff2"></i>friction patch</span><span><i style="background:#80736a"></i>rough</span><span><i style="background:#39d98a"></i>goal</span><span><i style="background:#ff4d6d"></i>path / fall</span></div>
+      </div>
+
+      <div class="card" id="result-card">
+        <div class="row between"><h2>Result</h2><span id="run-id" class="mono muted small"></span></div>
+        <div id="result-empty" class="muted">Run the spec to see how the robot does.</div>
+        <div id="result" class="hidden">
+          <div id="verdict" class="verdict"></div>
+          <div id="run-log" class="log mono small"></div>
+          <div id="checks"></div>
+          <div id="metrics" class="metrics"></div>
+          <div class="media">
+            <video id="video" controls muted playsinline class="hidden"></video>
+            <div id="snapshots" class="snapshots"></div>
+          </div>
+          <div id="charts" class="charts"></div>
+          <div class="row"><button id="btn-rerun" class="ghost">Load this spec to edit &amp; rerun</button>
+            <a id="link-json" class="small" target="_blank">run.json</a><a id="link-telemetry" class="small" target="_blank">telemetry.json</a></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between"><h2>Run history</h2><button id="btn-refresh" class="ghost small">refresh</button></div>
+        <div id="history"></div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

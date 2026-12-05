@@ -1,0 +1,21 @@
+[project]
+name = "terrain-trials"
+version = "0.1.0"
+description = "Natural-language terrain stress tests for a pretrained Unitree Go2, simulated remotely on Antioch"
+requires-python = ">=3.12, <3.13"
+dependencies = [
+    "antioch-sim[isaac-sim]>=0.6.21",
+    "openai>=1.40",
+    "pydantic>=2.7",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "python-dotenv>=1.0",
+]
+
+[tool.uv]
+compile-bytecode = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

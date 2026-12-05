@@ -1,0 +1,11 @@
+# Local Antioch state and environment caches
+.antioch/
+.venv/
+.uv-cache/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+# Secrets and local run data
+.env
+runs/
+outputs/
