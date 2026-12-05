@@ -1,6 +1,6 @@
-"""Bake Nemesis's Go1 display meshes and a walking-gait loop into app/static/assets/go1_preview.json.
+"""Bake Go1 display meshes and a walking-gait loop into app/static/assets/go1_preview.json.
 
-Source (read-only): nemesis/web/public/assets/go1_scene.json (meshes, MuJoCo Menagerie Go1) and
+Source (read-only): a folder holding go1_scene.json (meshes, MuJoCo Menagerie Go1) and
 sample_traj.json (a recorded Go1 rollout). The preview is cosmetic: the robot actually simulated on
 Antioch is Isaac Sim's pretrained Go2. Body poses are stored relative to the trunk, so the web UI
 can play the gait while moving the trunk along the Go2's real telemetry.
@@ -68,7 +68,7 @@ print(f"gait loop: frames {a}..{a + best} ({best} frames, {best * traj['dt']:.2f
       f"{np.abs(rel_p[a + best] - rel_p[a]).max() * 1000:.1f} mm")
 
 out = {
-    "source": "nemesis/web/public/assets/{go1_scene,sample_traj}.json (Unitree Go1, MuJoCo Menagerie meshes)",
+    "source": "go1_scene.json + sample_traj.json (Unitree Go1, MuJoCo Menagerie meshes)",
     "note": "display only; the simulated robot is Isaac Sim's pretrained Unitree Go2",
     "bodies": [b["name"] for b in scene["bodies"]],
     "geoms": [{k: g[k] for k in ("body", "pos", "quat", "rgba", "mesh")} for g in scene["geoms"] if g["type"] == "mesh"],

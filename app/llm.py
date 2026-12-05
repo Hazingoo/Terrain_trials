@@ -1,8 +1,8 @@
 """Natural language -> validated EnvironmentSpec, with the OpenAI API.
 
 The model writes JSON against the spec's JSON Schema; pydantic validates it and checks it is
-buildable. Invalid answers go back to the model once or twice with the exact validation errors
-(the repair loop Nemesis uses for its attack programs). The model never writes code.
+buildable. Invalid answers go back to the model once or twice with the exact validation errors.
+The model never writes code.
 """
 
 from __future__ import annotations

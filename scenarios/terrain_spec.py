@@ -39,7 +39,7 @@ POLICY_WZ = (-1.0, 1.0)
 SPEED_TRACKING = 0.6
 PATCH_THICKNESS = 0.004      # friction patches are 4 mm slabs on the ground
 RAMP_THICKNESS = 0.2
-# Every static block reaches this far below the floor (as in Nemesis's terrain boxes). A thin box
+# Every static block reaches this far below the floor. A thin box
 # (a 4 mm friction patch, a 1 cm rubble block) is thinner than a foot's contact penetration, and the
 # solver then pushes the foot out through the box's sides or bottom and traps it. Measured: the
 # 4 mm slab stalled the Go2 at its edge at friction 1.0 exactly as at 0.05 (Antioch runs 97610e04, c979db80).

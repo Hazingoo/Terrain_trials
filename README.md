@@ -22,7 +22,7 @@ prompt ──OpenAI──▶ EnvironmentSpec JSON ──pydantic──▶ valida
 | `app/llm.py` | OpenAI call: JSON mode, with the spec's JSON Schema in the prompt. The answer is validated with pydantic, and up to 2 repair rounds feed the validation errors back to the model. |
 | `app/runner.py` | Submits through `antioch.Client().scenario.run(...)`, follows the run, downloads its artifacts, and writes `runs/<id>/run.json` plus a line in `runs/index.jsonl`. |
 | `app/server.py`, `app/static/` | FastAPI and a no-build web UI (three.js is vendored). |
-| `tools/extract_go1_preview.py` | Builds `app/static/assets/go1_preview.json` from Nemesis's Go1 meshes and a recorded gait. It is used only in the web preview; the robot simulated on Antioch is the Go2. |
+| `tools/extract_go1_preview.py` | Builds `app/static/assets/go1_preview.json` from Go1 meshes (MuJoCo Menagerie) and a recorded gait. It is used only in the web preview; the robot simulated on Antioch is the Go2. |
 | `tests/` | Checks that the colliders and the terrain-height function agree, plus validation rules. |
 
 ## Setup

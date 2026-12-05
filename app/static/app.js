@@ -57,7 +57,7 @@ floor.position.z = -0.001;
 scene.add(floor);
 let envGroup = new THREE.Group(), runGroup = new THREE.Group();
 scene.add(envGroup, runGroup);
-// ── Robot: Nemesis's Go1 meshes (display only) posed by a baked gait loop ──
+// ── Robot: Go1 meshes (display only) posed by a baked gait loop ──
 // The simulated robot is the pretrained Go2; this model follows the Go2's telemetry in replays.
 const robot = new THREE.Group();   // world pose (spawn, or telemetry during a replay)
 scene.add(robot);
