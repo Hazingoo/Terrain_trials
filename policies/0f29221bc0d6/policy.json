@@ -1,0 +1,40 @@
+{
+  "id": "0f29221bc0d6",
+  "name": "NVIDIA Go2 PhysX policy (uploaded copy, verification)",
+  "uploaded_at": "2026-12-05T05:28:30+00:00",
+  "files": {
+    "policy.pt": {
+      "from": "physx_policy.pt",
+      "bytes": 174518,
+      "sha256": "984c802b8acd68c3199605ff36603f91ac9f3192eb1ebcfd80b0e764831abe0f"
+    },
+    "env.yaml": {
+      "from": "physx_env.yaml",
+      "bytes": 27260,
+      "sha256": "da282802fc3bec2f4d1a80818276680b91f73a716e26069bfee52e3fdf4d19af"
+    }
+  },
+  "torchscript": {
+    "files_in_archive": 27,
+    "root": "policy"
+  },
+  "env": {
+    "decimation": 4,
+    "sim_dt": 0.005,
+    "policy_hz": 50.0,
+    "actuators": [
+      "base_legs"
+    ],
+    "joint_pos_keys": [
+      ".*L_hip_joint",
+      ".*R_hip_joint",
+      "F[L,R]_thigh_joint",
+      "R[L,R]_thigh_joint",
+      ".*_calf_joint"
+    ],
+    "action_scale_in_yaml": 0.25
+  },
+  "engine_hint": null,
+  "notes": null,
+  "path": "policies/0f29221bc0d6"
+}

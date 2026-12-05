@@ -14,6 +14,7 @@ from openai import OpenAI
 from pydantic import ValidationError
 
 from app.paths import ts
+import arm_spec as asp  # scenarios/arm_spec.py
 
 DEFAULT_MODEL = "gpt-4.1-mini"
 MAX_REPAIRS = 2
@@ -53,6 +54,29 @@ If the request is not a physical environment for a walking robot, return {"error
 JSON Schema:
 {schema}"""
 
+ARM_SYSTEM = """You design tabletop pick-and-place tests for an SO-101 robot arm in Isaac Sim.
+
+Robot: SO-101, a small 5-DOF arm (about 30 cm reach) with a one-jaw gripper that opens to about 5.5 cm.
+Its base sits on the table. A scripted controller picks a cube up with a top-down grasp and places it
+on a target; the grasp is held by friction only.
+
+Frame (robot frame): the base is at x=0, y=0 on the table top; +x is forward (away from the base), +y is
+the robot's LEFT, z up. Units: metres, degrees, kilograms, seconds.
+Constraints (the spec is rejected otherwise):
+- The cube and the target must each be 0.12-0.31 m from the base and within ±70 degrees of +x.
+- The target must be at least 5 cm from the cube's start.
+- Cube edge 0.015-0.04 m, mass 0.005-0.3 kg, friction 0.05-1.5.
+Guidance for realistic values: wooden block mu 0.5-0.6, rubber 1.0-1.2, plastic 0.35-0.45, glossy or
+oily 0.1-0.2, ice 0.05; a 2.5 cm wooden cube weighs ~10 g, plastic ~15 g, aluminium ~40 g, steel ~120 g.
+Use target.platform_height_m (up to 0.06) for "onto a block / shelf / box"; keep 0 for the table.
+Use table.friction for the table surface (felt 0.8, wood 0.5, glass 0.2).
+Keep tolerance_m at 0.03 unless the user asks for precision.
+"name" is 2-6 words; "description" is one sentence restating the task.
+If the request is not a tabletop manipulation task for a small arm, return {"error": "<short reason>"}.
+
+JSON Schema:
+{schema}"""
+
 EDIT = """Current environment spec:
 {spec}
 
@@ -74,34 +98,38 @@ def _client() -> OpenAI:
     return OpenAI(timeout=60.0, max_retries=2)
 
 
-def system_prompt() -> str:
+def system_prompt(robot: str = "go2") -> str:
+    if robot == "so101":
+        return ARM_SYSTEM.replace("{schema}", json.dumps(asp.ArmTaskSpec.model_json_schema()))
     return SYSTEM.replace("{schema}", json.dumps(ts.EnvironmentSpec.model_json_schema()))
 
 
-def _parse(raw: str):
+def _parse(raw: str, robot: str = "go2"):
     data = json.loads(raw)
     if isinstance(data, dict) and "error" in data and len(data) == 1:
         raise GenerationError(f"The model declined: {data['error']}")
-    return ts.parse(data)
+    return asp.parse(data) if robot == "so101" else ts.parse(data)
 
 
-def generate(text: str, current: dict | None = None, model: str | None = None) -> dict:
+def generate(text: str, current: dict | None = None, model: str | None = None, robot: str = "go2") -> dict:
     """Returns {"spec": <validated spec dict>, "attempts": [...], "model": ...}."""
     model = model or os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
     text = text.strip()[:2000]
     if not text:
         raise GenerationError("Describe the environment first")
     user = EDIT.format(spec=json.dumps(current, indent=1), text=text) if current else f"User description: {text}"
-    messages = [{"role": "system", "content": system_prompt()}, {"role": "user", "content": user}]
+    messages = [{"role": "system", "content": system_prompt(robot)}, {"role": "user", "content": user}]
     client = _client()
     attempts: list[dict] = []
     for attempt in range(MAX_REPAIRS + 1):
         resp = client.chat.completions.create(model=model, messages=messages, response_format={"type": "json_object"}, temperature=0.2)
         raw = resp.choices[0].message.content or ""
         try:
-            spec = _parse(raw)
+            spec = _parse(raw, robot)
             attempts.append({"ok": True, "raw": raw})
             notes = []
+            if robot == "so101":
+                return {"spec": spec.model_dump(mode="json"), "attempts": attempts, "model": model, "notes": notes}
             need = ts.fair_duration(spec)
             if need is not None and spec.duration_s < need:
                 notes.append(f"duration_s raised from {spec.duration_s:g} to {need:g} s so the robot can reach the goal at its measured ~0.6 m/s per 1 m/s commanded")

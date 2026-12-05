@@ -25,7 +25,7 @@ import threading
 import traceback
 from pathlib import Path
 
-from app import alloy
+from app import alloy, policies, robots
 from app.paths import ROOT, RUNS, ts
 import controller as ctl  # scenarios/controller.py (on sys.path via app.paths)
 
@@ -74,9 +74,12 @@ def list_runs() -> list[dict]:
             except json.JSONDecodeError:
                 continue
             out.append({k: r.get(k) for k in ("run_id", "created_at", "status", "verdict", "prompt", "parent_run_id")}
-                       | {"name": r["spec"].get("name"), "fell": (r.get("results") or {}).get("fell"),
+                       | {"name": r["spec"].get("name"), "fell": (r.get("results") or {}).get("fell"), "robot_kind": robots.kind_of(r),
+                          "failure_kind": (r.get("results") or {}).get("failure_kind"),
                           "scenario_run_id": (r.get("antioch") or {}).get("scenario_run_id"), "spec_hash": r.get("spec_hash"),
-                          "controller": alloy.controller_label(r.get("controller")),
+                          "controller": robots.controller_label(robots.kind_of(r), r.get("controller")),
+                          "policy": (r.get("policy") or {}).get("name") if (r.get("policy") or {}).get("id") not in (None, "builtin") else None,
+                          "policy_id": (r.get("policy") or {}).get("id") or "builtin",
                           "alloy": ((r.get("alloy") or {}).get("upload") or {}).get("status")})
     return sorted(out, key=lambda r: r["created_at"], reverse=True)
 
@@ -88,10 +91,20 @@ def _log(record: dict, msg: str) -> None:
 
 
 def create(spec_dict: dict, prompt: str | None = None, parent_run_id: str | None = None, generation: dict | None = None,
-           controller: dict | None = None, retest_of: dict | None = None) -> dict:
-    spec = ts.parse(spec_dict)
-    derived = ts.derive(spec)
-    cfg = ctl.parse(controller or {})
+           controller: dict | None = None, retest_of: dict | None = None, policy_id: str | None = None, robot: str = "go2") -> dict:
+    kind = robots.get(robot)["id"]
+    spec = robots.parse_spec(kind, spec_dict)
+    if kind == "go2":
+        pol = policies.get(policy_id)  # raises PolicyError for an unknown id
+        pol_rec = {"id": pol["id"], "name": pol["name"]} | ({"path": pol["path"], "sha256": {k: v["sha256"] for k, v in pol["files"].items()}}
+                                                              if pol["id"] != "builtin" else {})
+    else:
+        if policy_id not in (None, "", "builtin", "scripted"):
+            raise policies.PolicyError("the SO-101 arm runs a scripted controller; uploaded policies are for the Go2")
+        pol = {"id": "scripted", "name": robots.ROBOTS[kind]["policy"]}
+        pol_rec = dict(pol)
+    derived = robots.derive(kind, spec)
+    cfg = robots.parse_controller(kind, controller)
     run_id = dt.datetime.now().strftime("r%Y%m%d-%H%M%S-") + secrets.token_hex(2)
     record = {
         "schema": RUN_SCHEMA,
@@ -102,13 +115,17 @@ def create(spec_dict: dict, prompt: str | None = None, parent_run_id: str | None
         "prompt": prompt,
         "parent_run_id": parent_run_id,
         "generation": generation,
-        "robot": {"model": "Unitree Go2", "policy": "Go2FlatTerrainPolicy (Isaac Sim pretrained, unmodified)"},
+        "robot_kind": kind,
+        "robot": {"model": robots.ROBOTS[kind]["name"], "policy": pol["name"] if kind != "go2" else
+                  ("Go2FlatTerrainPolicy (Isaac Sim pretrained, unmodified)" if pol["id"] == "builtin"
+                   else f"Go2FlatTerrainPolicy wrapper + uploaded policy {pol['id']} ({pol['name']})")},
+        "policy": pol_rec,
         "spec": spec.model_dump(mode="json"),
         "spec_hash": derived["spec_hash"],
         "derived": {k: v for k, v in derived.items() if k != "primitives"},
         "controller": cfg.model_dump(mode="json"),
         "retest_of": retest_of,
-        "antioch": {"scenario": SCENARIO, "project_root": str(ROOT)},
+        "antioch": {"scenario": robots.ROBOTS[kind]["scenario"], "project_root": str(ROOT)},
         "checks": [],
         "results": {},
         "artifacts": {},
@@ -142,16 +159,21 @@ def _execute(record: dict) -> None:
     """Submit a new run, then follow it to completion."""
     import antioch
 
-    spec_json = ts.canonical_json(ts.parse(record["spec"]))
+    kind = robots.kind_of(record)
+    spec_json = robots.canonical_json(kind, robots.parse_spec(kind, record["spec"]))
     params = {"spec_json": spec_json, "run_label": record["run_id"]}
-    cfg = ctl.parse(record.get("controller") or {})
-    if not cfg.is_identity():  # runs without a controller submit exactly the parameters they always did
+    cfg = robots.parse_controller(kind, record.get("controller"))
+    if not robots.controller_is_default(kind, cfg):  # runs without a controller submit exactly the parameters they always did
         params["controller_json"] = cfg.model_dump_json()
+    pol_param = policies.run_param((record.get("policy") or {}).get("id")) if kind == "go2" else None
+    if pol_param:  # the built-in policy keeps the original parameters
+        params["policy_json"] = pol_param
     try:
         with antioch.Client(project=ROOT) as client:
-            _log(record, "submitting to Antioch" + ("" if cfg.is_identity() else f" with controller '{alloy.controller_label(record['controller'])}'"))
+            _log(record, f"submitting {robots.ROBOTS[kind]['name']} trial to Antioch" + ("" if robots.controller_is_default(kind, cfg) else f" with controller '{robots.controller_label(kind, record['controller'])}'")
+                 + (f" and uploaded policy '{record['policy']['name']}' ({record['policy']['id']})" if pol_param else ""))
             with _submit_lock:
-                submission = client.scenario.run(SCENARIO, set=params, stream=False, timeout=TIMEOUT_S)
+                submission = client.scenario.run(record["antioch"].get("scenario") or SCENARIO, set=params, stream=False, timeout=TIMEOUT_S)
             record["antioch"]["invocation_id"] = submission.invocation_id
             record["status"] = "queued"
             _log(record, f"accepted: invocation {submission.invocation_id}, runs {list(submission.scenario_run_ids)}")
@@ -239,7 +261,7 @@ def upload_to_alloy(record: dict) -> dict:
 
 
 def add_investigation(record: dict, text: str, report_url: str | None, source: str, extra: dict | None = None) -> dict:
-    entry = alloy.investigation_entry(text, report_url, source) | (extra or {})
+    entry = alloy.investigation_entry(text, report_url, source, robots.kind_of(record)) | (extra or {})
     with _lock:
         record.setdefault("alloy", {}).setdefault("investigations", []).append(entry)
     _log(record, f"Alloy investigation saved ({source}{', with report link' if entry['report_url'] else ''})")

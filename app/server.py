@@ -12,12 +12,12 @@ import shutil
 import subprocess
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
-from app import alloy, analysis, llm, runner
+from app import alloy, analysis, arm_analysis, llm, policies, robots, runner
 from app.alloy_mcp import manager as alloy_mcp
 from app import alloy_mcp as amcp
 from app.alloy_mcp import CONFIRM_TOOL
@@ -38,10 +38,12 @@ def _resume_runs() -> None:
 class GenerateIn(BaseModel):
     prompt: str
     current: dict | None = None
+    robot: str = "go2"
 
 
 class SpecIn(BaseModel):
     spec: dict
+    robot: str = "go2"
 
 
 class RunIn(BaseModel):
@@ -50,6 +52,8 @@ class RunIn(BaseModel):
     parent_run_id: str | None = None
     generation: dict | None = None
     controller: dict | None = None
+    policy_id: str | None = None
+    robot: str = "go2"
 
 
 class RetestIn(BaseModel):
@@ -64,13 +68,21 @@ class InvestigationIn(BaseModel):
     source: str = "alloy (pasted in the web app)"
 
 
-def _validated(spec: dict) -> dict:
+def _robot(kind: str | None) -> str:
     try:
-        s = ts.parse(spec)
+        return robots.get(kind)["id"]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+def _validated(spec: dict, robot: str = "go2") -> dict:
+    kind = _robot(robot)
+    try:
+        s = robots.parse_spec(kind, spec)
     except ValidationError as exc:
         raise HTTPException(422, {"message": "spec is invalid", "errors": [
             {"loc": ".".join(str(p) for p in e["loc"]), "msg": e["msg"]} for e in exc.errors()]})
-    return {"spec": s.model_dump(mode="json"), "derived": ts.derive(s)}
+    return {"spec": s.model_dump(mode="json"), "derived": robots.derive(kind, s), "robot": kind}
 
 
 @app.get("/api/status")
@@ -89,41 +101,77 @@ def status():
             "antioch": antioch_ok, "antioch_detail": who, "alloy": alloy.status() | {"mcp": alloy_mcp.status()}}
 
 
+@app.get("/api/robots")
+def list_robots():
+    return [{k: v for k, v in r.items() if k in ("id", "name", "task", "scenario", "policy")} for r in robots.ROBOTS.values()]
+
+
 @app.get("/api/presets")
-def presets():
-    return {name: ts.preset(name).model_dump(mode="json") for name in ts.PRESETS}
+def presets(robot: str = "go2"):
+    return robots.presets(_robot(robot))
 
 
 @app.get("/api/schema")
-def schema():
-    return ts.EnvironmentSpec.model_json_schema()
+def schema(robot: str = "go2"):
+    return robots.schema(_robot(robot))
 
 
 @app.post("/api/generate")
 def generate(body: GenerateIn):
+    kind = _robot(body.robot)
     try:
-        out = llm.generate(body.prompt, current=body.current)
+        out = llm.generate(body.prompt, current=body.current, robot=kind)
     except llm.GenerationError as exc:
         raise HTTPException(400, {"message": str(exc), "attempts": exc.attempts})
-    return out | _validated(out["spec"])
+    return out | _validated(out["spec"], kind)
 
 
 @app.post("/api/validate")
 def validate(body: SpecIn):
-    return _validated(body.spec)
+    return _validated(body.spec, body.robot)
 
 
 @app.post("/api/runs")
 def create_run(body: RunIn):
-    _validated(body.spec)
-    controller = _controller(body.controller)
-    rec = runner.create(body.spec, prompt=body.prompt, parent_run_id=body.parent_run_id, generation=body.generation, controller=controller)
+    kind = _robot(body.robot)
+    _validated(body.spec, kind)
+    controller = _controller(body.controller, kind)
+    try:
+        rec = runner.create(body.spec, prompt=body.prompt, parent_run_id=body.parent_run_id, generation=body.generation, controller=controller,
+                            policy_id=body.policy_id, robot=kind)
+    except policies.PolicyError as exc:
+        raise HTTPException(422, str(exc))
     return rec
 
 
-def _controller(cfg: dict | None) -> dict:
+@app.get("/api/policies")
+def list_policies():
+    return policies.list_all()
+
+
+@app.post("/api/policies")
+async def upload_policy(policy: UploadFile = File(...), env: UploadFile = File(...), name: str = Form(""), notes: str = Form("")):
+    """Upload a TorchScript Go2 policy and its Isaac Lab env.yaml. Stored in policies/<id>/, which Antioch syncs."""
+    pb = await policy.read(policies.MAX_POLICY_BYTES + 1)
+    eb = await env.read(policies.MAX_ENV_BYTES + 1)
     try:
-        return ctl.parse(cfg or {}).model_dump(mode="json")
+        return policies.save(name, pb, eb, policy.filename or "policy.pt", env.filename or "env.yaml", notes=notes)
+    except policies.PolicyError as exc:
+        raise HTTPException(422, str(exc))
+
+
+@app.delete("/api/policies/{policy_id}")
+def delete_policy(policy_id: str):
+    try:
+        policies.delete(policy_id)
+    except policies.PolicyError as exc:
+        raise HTTPException(404, str(exc))
+    return {"deleted": policy_id}
+
+
+def _controller(cfg: dict | None, kind: str = "go2") -> dict:
+    try:
+        return robots.parse_controller(kind, cfg).model_dump(mode="json")
     except ValidationError as exc:
         raise HTTPException(422, {"message": "controller is invalid", "errors": [
             {"loc": ".".join(str(p) for p in e["loc"]), "msg": e["msg"]} for e in exc.errors()]})
@@ -137,8 +185,8 @@ def _load(run_id: str) -> dict:
 
 
 @app.get("/api/controller/schema")
-def controller_schema():
-    return ctl.ControllerConfig.model_json_schema()
+def controller_schema(robot: str = "go2"):
+    return robots.controller_schema(_robot(robot))
 
 
 @app.get("/api/runs/{run_id}/analysis")
@@ -147,7 +195,8 @@ def run_analysis(run_id: str):
     tel = alloy.load_telemetry(rec)
     if rec.get("status") != "completed" or tel is None:
         raise HTTPException(409, "the run has no telemetry yet")
-    out = analysis.analyse(rec, tel)
+    out = (arm_analysis if robots.kind_of(rec) == "so101" else analysis).analyse(rec, tel)
+    out["robot_kind"] = robots.kind_of(rec)
     out["alloy"] = rec.get("alloy") or {}
     job = out["alloy"].get("mcp_job")
     if job and job.get("status") == "running" and run_id not in alloy_mcp.tasks:
@@ -342,21 +391,30 @@ async def alloy_investigate(run_id: str):
 def retest(run_id: str, body: RetestIn):
     """Same environment (identical spec), new controller: a new Antioch run linked to this one."""
     rec = _load(run_id)
-    controller = _controller(body.controller)
+    kind = robots.kind_of(rec)
+    controller = _controller(body.controller, kind)
     if body.title and not controller.get("label"):
         controller["label"] = body.title[:80]
-    return runner.create(rec["spec"], prompt=rec.get("prompt"), parent_run_id=run_id, generation=rec.get("generation"),
-                         controller=controller, retest_of={"run_id": run_id, "source": body.source, "title": body.title})
+    try:
+        return runner.create(rec["spec"], prompt=rec.get("prompt"), parent_run_id=run_id, generation=rec.get("generation"),
+                             controller=controller, retest_of={"run_id": run_id, "source": body.source, "title": body.title},
+                             policy_id=(rec.get("policy") or {}).get("id"), robot=kind)  # same environment and policy; only the controller changes
+    except policies.PolicyError as exc:
+        raise HTTPException(409, f"this run's policy is no longer available: {exc}")
 
 
 @app.get("/api/runs/{run_id}/compare/{other_id}")
 def compare(run_id: str, other_id: str):
     a, b = _load(run_id), _load(other_id)
-    ma = analysis.metrics(a, alloy.load_telemetry(a))
-    mb = analysis.metrics(b, alloy.load_telemetry(b))
-    return {"original": {"run_id": run_id, "controller": a.get("controller"), "status": a.get("status")},
-            "improved": {"run_id": other_id, "controller": b.get("controller"), "status": b.get("status")},
-            "same_environment": a.get("spec_hash") == b.get("spec_hash"), "rows": analysis.compare(ma, mb)}
+    if robots.kind_of(a) != robots.kind_of(b):
+        raise HTTPException(409, "these runs used different robots")
+    mod = arm_analysis if robots.kind_of(a) == "so101" else analysis
+    ma = mod.metrics(a, alloy.load_telemetry(a))
+    mb = mod.metrics(b, alloy.load_telemetry(b))
+    return {"original": {"run_id": run_id, "controller": a.get("controller"), "status": a.get("status"), "policy": a.get("policy") or policies.BUILTIN_REF},
+            "improved": {"run_id": other_id, "controller": b.get("controller"), "status": b.get("status"), "policy": b.get("policy") or policies.BUILTIN_REF},
+            "same_policy": ((a.get("policy") or {}).get("id") or "builtin") == ((b.get("policy") or {}).get("id") or "builtin"),
+            "same_environment": a.get("spec_hash") == b.get("spec_hash"), "rows": mod.compare(ma, mb)}
 
 
 @app.get("/api/runs")
@@ -370,7 +428,9 @@ def run(run_id: str):
         rec = runner.load(run_id)
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "no such run")
-    rec["derived_primitives"] = ts.primitives(ts.parse(rec["spec"]))
+    rec["robot_kind"] = robots.kind_of(rec)
+    if rec["robot_kind"] == "go2":
+        rec["derived_primitives"] = ts.primitives(ts.parse(rec["spec"]))
     return rec
 
 
@@ -385,4 +445,7 @@ def artifact(run_id: str, name: str):
     return FileResponse(p)
 
 
+from app.shrink_api import router as _shrink_router  # noqa: E402 - "find simplest failing scene" (app/shrink.py)
+
+app.include_router(_shrink_router)  # before the static mount, which would otherwise catch these paths
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

@@ -114,6 +114,48 @@ run stops 1 s later.
 on flat ground. Steps and obstacles are deliberately out of its training distribution, so failures
 on them are expected results, not bugs.
 
+## Uploading a robot policy
+
+By default the Go2 runs Isaac Sim's built-in `Go2FlatTerrainPolicy` weights: `physx_policy.pt` or
+`newton_policy.pt` and the matching env YAML from Isaac Sim 6.0's assets, chosen by the physics engine.
+**Robot policy → Upload a policy** in the web app (or `POST /api/policies` with `policy` and `env` files)
+swaps in your own weights:
+
+- `policy`: a TorchScript file (`torch.jit.save`, as Isaac Lab's exporter writes). A plain checkpoint or
+  `state_dict` is rejected.
+- `env`: the Isaac Lab `env.yaml` it was trained with. Isaac Sim's loader reads `decimation`, `sim.dt`,
+  `sim.render_interval`, `scene.robot.actuators` (gains, limits) and `scene.robot.init_state` (default joints).
+
+The robot wrapper is unchanged, so the policy must take the built-in policy's 48-value observation (base
+linear and angular velocity, gravity, command, joint position error, joint velocity, previous action) and
+output 12 joint position targets (scaled by 0.25 around the default pose).
+
+Uploads are stored by content hash in `policies/<id>/`. Antioch syncs that folder with the project source,
+so it must not be gitignored. The run passes `policy_json` (id, path, sha256) to the scenario. The
+scenario checks the hashes and builds `Go2FlatTerrainPolicy(policy_path=…, env_config_path=…)`. A run
+without an uploaded policy submits exactly the parameters it always did. Retests keep the run's policy.
+The policy is recorded in the run, its Alloy metadata (`policy`, `policy_id`) and the investigation brief.
+
+NVIDIA's built-in files, to start from:
+[physx_policy.pt](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/Samples/Policies/go2/physx_policy.pt) ·
+[physx_env.yaml](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/Samples/Policies/go2/physx_env.yaml) ·
+[newton_policy.pt](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/Samples/Policies/go2/newton_policy.pt) ·
+[newton_env.yaml](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/Samples/Policies/go2/newton_env.yaml)
+
+## Second robot: SO-101 arm, pick and place
+
+The header has a **Go2 / SO-101** switch (also `?robot=so101`). Each robot has its own spec, presets, scenario, controller knobs and analysis; the runner, history, Alloy upload and MCP investigation are shared.
+
+- **Task:** pick a cube off the table and set it on a target disc (optionally on a raised block). Spec `arm/1.0` is in `scenarios/arm_spec.py`. It uses the robot frame (x forward, y left, metres) and rejects cubes and targets the arm cannot reach straight down to.
+- **Scenario:** `arm_trial_physx` in `scenarios/arm_trial.py`. It uses NVIDIA's `so101_new_calib.usd` (PhysX variant), PhysX at 240 Hz and a contact-only grasp (no attachment joint), so drops and slips are real.
+- **Controller:** scripted IK, with no learned policy. `scenarios/so101_kin.py` has forward and inverse kinematics built from the USD joint frames. Moves to and from the cube are joint-space; the descent, lift and lowering are Cartesian. Retest knobs live in `scenarios/arm_controller.py` (open/squeeze angle, grip gain, heights, speeds, dwell).
+- **Judging:** based on the cube's own final pose, not the gripper's. The `failure_kind` values are `unreachable`, `missed_grasp`, `dropped`, `timeout`, `tipped_over`, `off_target` and `not_resting`.
+- **Telemetry:**
+  - `telemetry.json` (schema `terrain-trials.arm-telemetry/v1`), at 60 Hz;
+  - `telemetry.mcap` (`/so101/joint_states`, `/so101/grasp_site`, `/so101/gripper`, `/object/cube`, `/task/phase`, `/events`, ...), uploaded to Alloy like the Go2's;
+  - the debug panel's analysis comes from `app/arm_analysis.py`.
+- Uploaded policies apply to the Go2 only.
+
 ## Alloy debugging loop
 
 Generate environment → run on Antioch → detect the failure → send telemetry to Alloy → investigate →
@@ -145,6 +187,32 @@ apply a controller change → rerun the identical environment → compare.
    (`controller_json`) as a new Antioch run linked to the original. The panel then compares the two runs:
    fall, time to fall, course completion, furthest x, speed tracking, lateral offset, heading drift, tilt and
    clearance.
+
+## Simplest failing scene (simprop shrinking)
+
+A completed, failed Go2 or SO-101 run has a **Find simplest failing scene** button. It uses
+`../simprop`'s property-based shrinking to try one scene change at a time with the same robot,
+policy, controller, duration and pass criteria. It keeps the least complex candidate that still
+fails in each round, until no simpler candidate fails or the run budget (24 by default) is spent.
+
+- **Go2** can drop terrain features, soften ramps and steps, restore grip, or simplify commands.
+  Candidates still have to satisfy the terrain and goal-reachability checks.
+- **SO-101** moves the cube's size, mass, friction, yaw and position, the table's friction, and the
+  target's position and platform height toward the standard preset. Candidates must pass the arm
+  spec's reachability and separation checks. The ladder shows the cube's final distance to the target.
+- **Same failure mode only** is enabled by default. SO-101 uses the scenario's reported failure
+  kind, such as a missed grasp, dropped cube, or off-target placement.
+- Candidates run cheapest first, two at a time, and the first still-failing one is taken
+  (`Tester(chunk=2)`). A specific spec that already ran with the same robot is reused, not rerun.
+- Every candidate is an ordinary run (video, telemetry, analysis) tagged `shrink_of`. The job is
+  `runs/shrinks/<job_id>.json`. A server restart marks running jobs `interrupted`; **Resume**
+  continues from the last step.
+
+| Path | What it is |
+|---|---|
+| `app/simprop.py` | Copy of `../simprop/simprop/__init__.py` (that project pins antioch 0.5) plus a run budget, first-fail chunks, cancellation and progress events |
+| `app/shrink.py` | Scene complexity, shrink moves, failure modes, Antioch runner, jobs |
+| `app/shrink_api.py`, `app/static/shrink.{js,css}` | Routes `/api/runs/{id}/shrink`, `/api/runs/{id}/shrinks`, `/api/shrinks/{job}[/cancel|/resume]`, and the result-page card |
 
 ## Run records
 

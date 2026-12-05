@@ -30,6 +30,16 @@ const EXAMPLES = [
 ];
 
 let schema = null, spec = null, derived = null, lastPrompt = null, lastGeneration = null, parentRun = null;
+let robotKind = new URLSearchParams(location.search).get("robot") || localStorage.getItem("robot") || "go2";
+if (!["go2", "so101"].includes(robotKind)) robotKind = "go2";
+document.body.dataset.robot = robotKind;
+const EXAMPLES_ARM = [
+  "Pick up a 2 cm wooden cube and put it on the green mat to the left",
+  "A heavy steel cube (3 cm, 120 g) moved 10 cm to the right",
+  "A glossy plastic cube that is hard to grip, placed onto a 4 cm block",
+  "Pick a rubber cube from the far edge of the reach and bring it close",
+  "A small 1.6 cm cube rotated 30 degrees on a glass table",
+];
 let viewingRun = null, pollTimer = null;
 
 // ── 3D viewer ──────────────────────────────────────────────────────────────
@@ -103,9 +113,9 @@ function placeRobot(x, y, z, rollDeg, pitchDeg, yawDeg) {
 }
 
 // Replay: trunk follows the Go2 telemetry; legs cycle the gait in proportion to distance walked.
-const replay = { tel: null, t: 0, playing: false, phase: null, z0: 0, last: null };
+const replay = { tel: null, t: 0, playing: false, arm: false, phase: null, z0: 0, last: null };
 function prepareReplay(tel) {
-  replay.tel = tel; replay.t = 0; replay.playing = !!tel;
+  replay.arm = false; replay.tel = tel; replay.t = 0; replay.playing = !!tel;
   $("#playback").classList.toggle("hidden", !tel);
   if (!tel) { if (go1.ready) { setGait(0); placeRobot(0, 0, go1.trunkZ, 0, 0, 0); } return; }
   const c = tel.columns, settled = c.phase.map((p, i) => (p === "settle" ? c.z[i] - c.terrain_z[i] : null)).filter((v) => v !== null);
@@ -136,7 +146,7 @@ new ResizeObserver(resize).observe(viewer);
   if (replay.tel) {
     const c = replay.tel.columns, end = c.t[c.t.length - 1];
     if (replay.playing && replay.last !== null) { replay.t += (now - replay.last) / 1000; if (replay.t > end) replay.t = c.t[0]; }
-    showReplayAt(Math.max(c.t[0], replay.t));
+    (replay.arm ? showArmReplayAt : showReplayAt)(Math.max(c.t[0], replay.t));
   }
   replay.last = now ?? null;
   controls.update(); renderer.render(scene, camera); requestAnimationFrame(loop);
@@ -188,8 +198,112 @@ function drawRun(tel, fall) {
   }
 }
 
+
+// ── SO-101 arm: kinematic model (scenarios/so101_kin.py), scene, replay ─────
+// Joint frames from NVIDIA's so101_new_calib.usd: [pos0 in parent, rot0 (w, x, y, z)]; child = parent·T(pos0)·R(rot0)·Rz(q).
+const SO101_JOINTS = [
+  [[0.0207909, -0.0230745, 0.0948817], [9e-07, -0.7071055, -0.7071081, 9e-07]],
+  [[-0.0303992, -0.0182778, -0.0542], [0.4999982, -0.5, -0.5, -0.5000018]],
+  [[-0.11257, -0.028, 0.0], [0.7071055, 0, 0, 0.7071081]],
+  [[-0.1349, 0.0052, 0.0], [0.7071055, 0, 0, -0.7071081]],
+  [[0.0, -0.0611, 0.0181], [9e-07, 9e-07, 0.7071081, 0.7071055]],
+  [[0.0202, 0.0188, -0.0234], [0.7071055, 0.7071081, 0, 0]],
+];
+const SO101_HOME = [0.137, -0.3703, 0.4467, 1.4943, 0.137, 0.61];  // start pose (rad), gripper open 35°
+const W2D = new THREE.Matrix4().makeRotationZ(Math.PI / 2);   // simulator world (arm faces -y) -> display (x forward)
+function so101Points(q) {
+  let T = new THREE.Matrix4();
+  const pts = [new THREE.Vector3(0, 0, 0)], mats = [];
+  SO101_JOINTS.forEach(([p, r], i) => {
+    const F = new THREE.Matrix4().compose(new THREE.Vector3(...p), new THREE.Quaternion(r[1], r[2], r[3], r[0]), new THREE.Vector3(1, 1, 1));
+    T = T.clone().multiply(F).multiply(new THREE.Matrix4().makeRotationZ(q[i] || 0));
+    mats.push(T); pts.push(new THREE.Vector3().setFromMatrixPosition(T));
+  });
+  const g = mats[4], jaw = mats[5];
+  const at = (M, v) => new THREE.Vector3(...v).applyMatrix4(M).applyMatrix4(W2D);
+  return { chain: pts.slice(0, 6).map((v) => v.applyMatrix4(W2D)), site: at(g, [0, 0, -0.088]), fixedTip: at(g, [-0.0113, 0, -0.0988]),
+           fixedBase: at(g, [-0.0113, 0, -0.06]), jawTip: at(jaw, [-0.0089, -0.077, 0.019]), jawBase: at(jaw, [0, 0, 0]) };
+}
+const armGroup = new THREE.Group(); scene.add(armGroup); armGroup.visible = false;
+const armMat = new THREE.MeshStandardMaterial({ color: 0xb4bbc8, metalness: 0.3, roughness: 0.45 });
+const armLinks = [], armJoints = [];
+for (let i = 0; i < 7; i++) { const m = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 1, 10), armMat); armGroup.add(m); armLinks.push(m); }
+for (let i = 0; i < 6; i++) { const m = new THREE.Mesh(new THREE.SphereGeometry(0.013, 12, 8), armMat); armGroup.add(m); armJoints.push(m); }
+const armSite = new THREE.Mesh(new THREE.SphereGeometry(0.005), new THREE.MeshBasicMaterial({ color: 0xf2bf33 })); armGroup.add(armSite);
+const armBase = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 0.03, 24), new THREE.MeshStandardMaterial({ color: 0x3a3f48 }));
+armBase.rotation.x = Math.PI / 2; armBase.position.z = 0.015; armGroup.add(armBase);
+let armScene = new THREE.Group(); armGroup.add(armScene);
+let armCube = null;
+function stick(m, a, b) {
+  const d = new THREE.Vector3().subVectors(b, a), len = Math.max(d.length(), 1e-4);
+  m.position.copy(a).addScaledVector(d, 0.5); m.scale.set(1, len, 1);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+}
+function poseArm(q) {
+  const P = so101Points(q), c = P.chain;
+  for (let i = 0; i < 5; i++) stick(armLinks[i], c[i], c[i + 1]);
+  stick(armLinks[5], P.fixedBase, P.fixedTip); stick(armLinks[6], P.jawBase, P.jawTip);
+  c.forEach((v, i) => armJoints[i].position.copy(v));
+  armSite.position.copy(P.site);
+}
+const toDisplay = (wx, wy) => [-wy, wx];  // simulator world -> robot/display frame
+function drawArmScene(sp) {
+  armGroup.remove(armScene); armScene = new THREE.Group(); armGroup.add(armScene);
+  const table = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9), new THREE.MeshStandardMaterial({ color: 0x1b222b, roughness: 0.9 }));
+  table.position.set(0.15, 0, -0.0005); armScene.add(table);
+  const g = new THREE.GridHelper(0.9, 18, 0x2f3a48, 0x232c37); g.rotation.x = Math.PI / 2; g.position.set(0.15, 0, 0); armScene.add(g);
+  const t = sp.target, cu = sp.cube;
+  const ring = new THREE.Mesh(new THREE.RingGeometry(t.tolerance_m * 0.85, t.tolerance_m, 40), new THREE.MeshBasicMaterial({ color: 0x39d98a, side: THREE.DoubleSide }));
+  ring.position.set(t.x_m, t.y_m, t.platform_height_m + 0.001); armScene.add(ring);
+  if (t.platform_height_m > 0) {
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, t.platform_height_m), new THREE.MeshStandardMaterial({ color: 0x73829a }));
+    b.position.set(t.x_m, t.y_m, t.platform_height_m / 2); armScene.add(b);
+  }
+  armCube = new THREE.Mesh(new THREE.BoxGeometry(cu.size_m, cu.size_m, cu.size_m), new THREE.MeshStandardMaterial({ color: 0xd9573f, roughness: 0.6 }));
+  armCube.add(new THREE.LineSegments(new THREE.EdgesGeometry(armCube.geometry), new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.4 })));
+  armCube.position.set(cu.x_m, cu.y_m, cu.size_m / 2); armCube.rotation.z = THREE.MathUtils.degToRad(cu.yaw_deg); armScene.add(armCube);
+  poseArm(SO101_HOME);
+}
+function prepareArmReplay(tel) {
+  replay.arm = !!tel; replay.tel = tel; replay.t = 0; replay.playing = !!tel;
+  $("#playback").classList.toggle("hidden", !tel);
+  if (!tel) { poseArm(SO101_HOME); return; }
+  const c = tel.columns; $("#scrub").max = c.t[c.t.length - 1]; $("#scrub").step = 0.02; $("#btn-play").textContent = "❚❚";
+}
+function showArmReplayAt(t) {
+  const c = replay.tel.columns, n = c.t.length;
+  const i = Math.min(n - 1, Math.max(0, Math.round((t - c.t[0]) / (c.t[1] - c.t[0]))));
+  const q = replay.tel.joints?.position?.[i];
+  if (q) poseArm(q);
+  if (armCube) {
+    const [x, y] = toDisplay(c.cube_x[i], c.cube_y[i]);
+    armCube.position.set(x, y, c.cube_z[i]); armCube.rotation.z = THREE.MathUtils.degToRad(c.cube_yaw_deg[i] + 90);
+  }
+  $("#scrub").value = t;
+  $("#scrub-label").textContent = `${t.toFixed(2)} s · ${c.phase[i]} · cube ${(c.cube_height[i] * 100).toFixed(1)} cm up · ${c.held[i] ? "in gripper" : "free"}`;
+}
+function armCharts(tel, rec, win) {
+  const c = tel.columns, idx = win ? sliceWin(c, win) : c.t.map((_, i) => i), pick = (a) => idx.map((i) => a[i]);
+  if (idx.length < 2) return [];
+  const t = pick(c.t), ev = rec.results?.events || [], drop = ev.find((e) => e.type === "drop"), mark = drop ? drop.t : null;
+  const cm = (a) => pick(a).map((v) => v * 100);
+  const out = [
+    chart("cube height above support (cm)", t, [{ name: "cube", y: cm(c.cube_height), color: "#d9573f" }], { markX: mark }),
+    chart("cube ↔ grasp site distance (cm)", t, [{ name: "distance", y: cm(c.cube_site_dist), color: "#f2bf33" }], { thresholds: [{ y: 2, color: "#ff4d6d" }], markX: mark }),
+    chart("gripper angle (°)", t, [{ name: "measured", y: pick(c.gripper_deg), color: "#5b9dff" }, { name: "commanded", y: pick(c.gripper_cmd_deg), color: "#8b98a8", dash: true }],
+      { thresholds: rec.results?.gripper?.contact_deg !== undefined ? [{ y: rec.results.gripper.contact_deg, color: "#39d98a" }] : [], markX: mark }),
+    chart("gripper torque (N·m)", t, [{ name: "effort", y: pick(c.gripper_effort), color: "#b48cff" }], { markX: mark }),
+    chart("cube distance to target (cm)", t, [{ name: "xy distance", y: cm(c.target_dist_xy), color: "#39d98a" }], { thresholds: [{ y: rec.spec.target.tolerance_m * 100, color: "#39d98a" }], markX: mark }),
+    chart("grasp site error (cm)", t, [{ name: "tracking", y: cm(c.site_err), color: "#5b9dff" }, { name: "model mismatch", y: cm(c.fk_err), color: "#d98c40", dash: true }], { markX: mark }),
+  ];
+  const v = tel.joints?.velocity;
+  if (v) out.push(chart("peak joint speed (rad/s)", t, [{ name: "max |q̇| arm", y: idx.map((i) => Math.max(...v[i].slice(0, 5).map(Math.abs))), color: "#8b98a8" }], { markX: mark }));
+  return out;
+}
+function drawArmCharts(tel, rec) { $("#charts").replaceChildren(...armCharts(tel, rec, null)); }
+
 // ── Spec editor ────────────────────────────────────────────────────────────
-const defOf = (name) => (name === "EnvironmentSpec" ? schema : schema.$defs[name]);
+const defOf = (name) => (name === "EnvironmentSpec" || name === "ArmTaskSpec" ? schema : schema.$defs[name]);
 function propInfo(defName, key) {
   const p = defOf(defName).properties[key] || {};
   const types = p.anyOf ? p.anyOf.map((a) => a.type) : [p.type];
@@ -221,7 +335,17 @@ function defaults(defName) {
   return out;
 }
 
+function renderArmEditor() {
+  $("#spec-name").value = spec.name || "";
+  $("#spec-desc").textContent = spec.description || "";
+  const changed = () => { syncJson(); validateSoon(); };
+  $("#arm-globals").replaceChildren(field("Table", spec.table, "friction", changed), field("ArmTaskSpec", spec, "duration_s", changed));
+  $("#arm-cube").replaceChildren(...["size_m", "mass_kg", "friction", "x_m", "y_m", "yaw_deg"].map((k) => field("Cube", spec.cube, k, changed)));
+  $("#arm-target").replaceChildren(...["x_m", "y_m", "tolerance_m", "platform_height_m"].map((k) => field("Target", spec.target, k, changed)));
+  syncJson();
+}
 function renderEditor() {
+  if (robotKind === "so101") return renderArmEditor();
   $("#spec-name").value = spec.name || "";
   $("#spec-desc").textContent = spec.description || "";
   const changed = () => { syncJson(); validateSoon(); };
@@ -252,9 +376,16 @@ let validateTimer = null;
 function validateSoon() { clearTimeout(validateTimer); validateTimer = setTimeout(validate, 250); }
 async function validate() {
   try {
-    const out = await api("/api/validate", { method: "POST", body: { spec } });
+    const out = await api("/api/validate", { method: "POST", body: { spec, robot: robotKind } });
     derived = out.derived;
     $("#spec-errors").classList.add("hidden");
+    if (robotKind === "so101") {
+      $("#spec-hash").textContent = `spec ${derived.spec_hash} · carry ${(derived.transport_distance_m * 100).toFixed(0)} cm`;
+      $("#spec-warnings").replaceChildren();
+      $("#btn-run").disabled = false;
+      if (!viewingRun || viewingRun.spec_hash !== derived.spec_hash) { prepareArmReplay(null); drawArmScene(spec); }
+      return;
+    }
     $("#spec-hash").textContent = `spec ${derived.spec_hash} · ${derived.collider_count} colliders`;
     $("#spec-warnings").replaceChildren(...derived.warnings.map((w) => el("div", {}, "⚠ " + w)));
     $("#btn-run").disabled = false;
@@ -280,7 +411,7 @@ async function generate(modify) {
   const btns = [$("#btn-generate"), $("#btn-refine")]; btns.forEach((b) => (b.disabled = true));
   $("#gen-status").innerHTML = '<span class="spinner"></span>asking the model…';
   try {
-    const out = await api("/api/generate", { method: "POST", body: { prompt, current: modify ? spec : null } });
+    const out = await api("/api/generate", { method: "POST", body: { prompt, current: modify ? spec : null, robot: robotKind } });
     const tries = out.attempts.length;
     setSpec(out.spec, { prompt: modify && lastPrompt ? `${lastPrompt}\n→ ${prompt}` : prompt, generation: { model: out.model, attempts: tries }, parent: modify ? parentRun : null });
     $("#gen-status").textContent = `✓ ${out.model}${tries > 1 ? ` (repaired after ${tries - 1} invalid draft${tries > 2 ? "s" : ""})` : ""}${(out.notes || []).length ? " · " + out.notes.join("; ") : ""}`;
@@ -289,20 +420,59 @@ async function generate(modify) {
   } finally { btns.forEach((b) => (b.disabled = false)); }
 }
 
+// ── Policies ──────────────────────────────────────────────────────────────
+let policyList = [];
+async function loadPolicies(select) {
+  policyList = await api("/api/policies");
+  const sel = $("#policy-select"), keep = select || sel.value || localStorage.getItem("policy") || "builtin";
+  sel.replaceChildren(...policyList.map((p) => el("option", { value: p.id }, p.id === "builtin" ? p.name : `${p.name} · ${p.id}`)));
+  sel.value = policyList.some((p) => p.id === keep) ? keep : "builtin";
+  const b = policyList.find((p) => p.id === "builtin");
+  $("#policy-downloads").replaceChildren(...Object.entries(b.download).map(([f, u]) => el("a", { href: u, class: "mono" }, f)));
+  showPolicyInfo();
+}
+function showPolicyInfo() {
+  const p = policyList.find((x) => x.id === $("#policy-select").value);
+  localStorage.setItem("policy", p?.id || "builtin");
+  $("#policy-info").textContent = !p || p.id === "builtin" ? "physx/newton policy chosen by engine" :
+    `${(p.files["policy.pt"].bytes / 1024).toFixed(0)} KB · ${p.env.policy_hz} Hz policy · uploaded ${p.uploaded_at.slice(0, 16).replace("T", " ")}`;
+}
+$("#policy-select").onchange = showPolicyInfo;
+$("#btn-upload-policy").onclick = async () => {
+  const f = $("#policy-file").files[0], e = $("#policy-env").files[0];
+  if (!f || !e) { $("#policy-status").textContent = "choose both files"; return; }
+  const fd = new FormData(); fd.append("policy", f); fd.append("env", e); fd.append("name", $("#policy-name").value.trim());
+  $("#policy-status").textContent = "uploading…";
+  try {
+    const r = await fetch("/api/policies", { method: "POST", body: fd });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    $("#policy-status").textContent = `✓ uploaded ${d.name} (${d.id}); selected for the next run`;
+    $("#policy-file").value = ""; $("#policy-env").value = ""; $("#policy-name").value = "";
+    await loadPolicies(d.id);
+  } catch (err) { $("#policy-status").textContent = "✕ " + err.message; }
+};
+loadPolicies().catch((e) => console.warn("policies", e));
+
 // ── Runs ──────────────────────────────────────────────────────────────────
 async function startRun() {
   $("#btn-run").disabled = true;
   try {
-    const rec = await api("/api/runs", { method: "POST", body: { spec, prompt: lastPrompt, parent_run_id: parentRun, generation: lastGeneration } });
+    const rec = await api("/api/runs", { method: "POST", body: { spec, prompt: lastPrompt, parent_run_id: parentRun, generation: lastGeneration, robot: robotKind,
+      policy_id: robotKind === "go2" ? ($("#policy-select").value || "builtin") : null } });
     showRun(rec.run_id); refreshHistory();
   } catch (e) { alert(e.message); } finally { $("#btn-run").disabled = false; }
 }
 
 const fmt = (v, d = 2) => (v === null || v === undefined ? "—" : typeof v === "number" ? v.toFixed(d) : String(v));
+window.showRun = (runId) => showRun(runId);  // used by shrink.js
 async function showRun(runId) {
   clearTimeout(pollTimer);
   const rec = await api(`/api/runs/${runId}`);
   viewingRun = rec;
+  const isArm = rec.robot_kind === "so101";
+  if ((isArm ? "so101" : "go2") !== robotKind) await switchRobot(isArm ? "so101" : "go2", { spec: rec.spec, keepRun: true });
+  document.dispatchEvent(new CustomEvent("run-shown", { detail: rec }));  // shrink.js
   $("#result-empty").classList.add("hidden"); $("#result").classList.remove("hidden");
   $("#run-id").textContent = `${rec.run_id}${rec.antioch?.scenario_run_id ? " · " + rec.antioch.scenario_run_id : ""}`;
   const done = rec.status === "completed" || rec.status === "error";
@@ -316,7 +486,7 @@ async function showRun(runId) {
     const pass = rec.verdict === "passed";
     v.className = `verdict ${pass ? "pass" : "fail"}`;
     const r = rec.results || {};
-    const why = r.fell ? `fell at x=${fmt(r.fall?.x)} m after ${fmt(r.fall?.walk_t, 1)} s (${r.fall?.reason})` : r.reached_goal ? `reached x=${fmt(r.goal_x_m)} m in ${fmt(r.goal_time_s, 1)} s` : `stopped at x=${fmt(r.max_x_m)} m`;
+    const why = isArm ? (r.success ? `placed ${fmt((r.final_target_dist_m || 0) * 100, 1)} cm from the target` : `${(r.failure_kind || "failed").replace(/_/g, " ")} · cube ended ${fmt((r.final_target_dist_m || 0) * 100, 1)} cm from the target`) : r.fell ? `fell at x=${fmt(r.fall?.x)} m after ${fmt(r.fall?.walk_t, 1)} s (${r.fall?.reason})` : r.reached_goal ? `reached x=${fmt(r.goal_x_m)} m in ${fmt(r.goal_time_s, 1)} s` : `stopped at x=${fmt(r.max_x_m)} m`;
     v.replaceChildren(pass ? "PASS" : (rec.verdict || "").toUpperCase(), el("small", {}, `${rec.spec.name} · ${why}`));
   }
   $("#run-log").replaceChildren(...(rec.log || []).map((l) => el("div", {}, `${l.t.slice(11, 19)}  ${l.msg}`)));
@@ -324,10 +494,14 @@ async function showRun(runId) {
   $("#checks").replaceChildren(...(rec.checks || []).map((c) => el("div", { class: `check ${c.passed ? "ok" : "no"}` },
     el("span", { class: "mark" }, c.passed ? "✓" : "✕"), el("div", {}, el("div", {}, c.criterion), el("div", { class: "detail" }, c.detail || "")))));
   const r = rec.results || {};
-  const metrics = done && rec.status === "completed" ? [
+  const metrics = done && rec.status === "completed" ? (isArm ? [
+    ["result", r.success ? "placed" : (r.failure_kind || "—").replace(/_/g, " "), ""], ["to target", fmt((r.final_target_dist_m ?? NaN) * 100, 1), "cm"],
+    ["max lift", fmt((r.max_cube_height_m ?? NaN) * 100, 1), "cm"], ["max slip", fmt((r.max_slip_m ?? NaN) * 100, 1), "cm"],
+    ["drops", fmt(r.drops, 0), ""], ["pushed before grasp", fmt((r.pushed_before_close_m ?? NaN) * 100, 1), "cm"],
+    ["final tilt", fmt(r.final_tilt_deg, 0), "°"], ["duration", fmt(r.duration_s, 1), "s"]] : [
     ["progress x", fmt(r.progress_x_m), "m"], ["path length", fmt(r.path_m), "m"], ["mean speed", fmt(r.mean_speed_mps), "m/s"],
     ["max tilt", fmt(r.max_tilt_deg, 1), "°"], ["min clearance", fmt(r.min_clearance_m, 3), "m"], ["goal", fmt(r.goal_x_m), "m"],
-    ["time to goal", fmt(r.goal_time_s, 1), "s"], ["yaw turned", fmt(r.total_yaw_deg, 0), "°"]] : [];
+    ["time to goal", fmt(r.goal_time_s, 1), "s"], ["yaw turned", fmt(r.total_yaw_deg, 0), "°"]]) : [];
   $("#metrics").replaceChildren(...metrics.map(([k, val, u]) => el("div", { class: "metric" }, el("div", { class: "v" }, val, el("span", { class: "small muted" }, " " + u)), el("div", { class: "k" }, k))));
   const art = rec.artifacts || {};
   const url = (n) => `/api/runs/${rec.run_id}/artifacts/${encodeURIComponent(n)}`;
@@ -340,12 +514,17 @@ async function showRun(runId) {
   $("#link-telemetry").href = art["telemetry.json"] ? url("telemetry.json") : "#";
   $("#link-telemetry").classList.toggle("hidden", !art["telemetry.json"]);
   $("#charts").replaceChildren();
-  drawEnvironment(rec.derived_primitives, rec.derived?.goal_x);
   let tel = null;
-  if (art["telemetry.json"]) {
-    tel = await fetch(url("telemetry.json")).then((x) => x.json());
-    drawRun(tel, r.fall); drawCharts(tel, rec);
-  } else drawRun(null);
+  if (isArm) {
+    if (art["telemetry.json"]) tel = await fetch(url("telemetry.json")).then((x) => x.json());
+    drawArmScene(rec.spec); prepareArmReplay(tel); if (tel) drawArmCharts(tel, rec);
+  } else {
+    drawEnvironment(rec.derived_primitives, rec.derived?.goal_x);
+    if (art["telemetry.json"]) {
+      tel = await fetch(url("telemetry.json")).then((x) => x.json());
+      drawRun(tel, r.fall); drawCharts(tel, rec);
+    } else drawRun(null);
+  }
   if (done && rec.status === "completed" && tel) renderDebug(rec, tel).catch((e) => console.warn("debug panel", e));
   else $("#debug-card").classList.add("hidden");
   if (!done) pollTimer = setTimeout(() => showRun(runId), 3000); else refreshHistory();
@@ -384,6 +563,7 @@ const kvs = (o) => Object.entries(o || {}).filter(([k, v]) => k !== "label" && v
 const sliceWin = (c, w) => { const idx = []; for (let i = 0; i < c.t.length; i++) if (c.t[i] >= w.t_from && c.t[i] <= w.t_to) idx.push(i); return idx; };
 
 function evidenceCharts(tel, rec, an, win) {
+  if (rec.robot_kind === "so101") return armCharts(tel, rec, win);
   const c = tel.columns, idx = sliceWin(c, win), pick = (a) => idx.map((i) => a[i]);
   if (idx.length < 2) return [];
   const t = pick(c.t), fallT = rec.results?.fall?.t ?? null, out = [];
@@ -556,7 +736,8 @@ async function renderCompare(rec, an) {
   const fmtv = (v) => (v === null || v === undefined ? "—" : typeof v === "boolean" ? (v ? "yes" : "no") : typeof v === "number" ? +v.toFixed(3) : v);
   const ctlTxt = (c) => (c && (c.label || Object.keys(c).some((k) => ["heading_kp", "lateral_kp"].includes(k) && c[k]))) ? (c.label || "custom") : "none";
   box.append(el("h3", {}, "Original vs improved (same environment)"),
-    el("div", { class: "cmp-head" }, el("span", {}, `original ${pair[0]} · controller ${ctlTxt(cmp.original.controller)}`), el("span", {}, `improved ${pair[1]} · controller ${ctlTxt(cmp.improved.controller)}`)),
+    el("div", { class: "cmp-head" }, el("span", {}, `original ${pair[0]} · controller ${ctlTxt(cmp.original.controller)}${cmp.same_policy ? "" : " · policy " + cmp.original.policy.name}`), el("span", {}, `improved ${pair[1]} · controller ${ctlTxt(cmp.improved.controller)}${cmp.same_policy ? "" : " · policy " + cmp.improved.policy.name}`)),
+    cmp.same_policy ? "" : el("div", { class: "warnings" }, el("div", {}, "⚠ the two runs used different policies")),
     cmp.same_environment ? "" : el("div", { class: "warnings" }, el("div", {}, "⚠ the two runs used different environment specs")),
     el("table", { class: "cmp" }, el("tr", {}, el("th", {}, "metric"), el("th", {}, "original"), el("th", {}, "improved"), el("th", {}, "Δ")),
       ...cmp.rows.filter((r) => r.original !== null || r.improved !== null).map((r) => el("tr", {}, el("td", {}, r.label), el("td", {}, fmtv(r.original)), el("td", {}, fmtv(r.improved)),
@@ -581,7 +762,7 @@ async function renderDebug(rec, tel, keepOpen = false) {
     el("div", { class: "small muted" }, "evidence: " + c.evidence.join(", ")))));
   if (!an.causes.length) $("#dbg-causes").append(el("p", { class: "muted small" }, an.failed ? "No specific cause detected from the telemetry." : "—"));
   const win = { ...an.window };
-  const drawWin = (w) => { $("#dbg-window").textContent = `sim time ${w.t_from.toFixed(1)}–${w.t_to.toFixed(1)} s (walk ${(w.t_from - (tel.settle_s || 1.5)).toFixed(1)}–${(w.t_to - (tel.settle_s || 1.5)).toFixed(1)} s)`; $("#dbg-charts").replaceChildren(...evidenceCharts(tel, rec, an, w)); };
+  const drawWin = (w) => { $("#dbg-window").textContent = rec.robot_kind === "so101" ? `sim time ${w.t_from.toFixed(1)}–${w.t_to.toFixed(1)} s` : `sim time ${w.t_from.toFixed(1)}–${w.t_to.toFixed(1)} s (walk ${(w.t_from - (tel.settle_s || 1.5)).toFixed(1)}–${(w.t_to - (tel.settle_s || 1.5)).toFixed(1)} s)`; $("#dbg-charts").replaceChildren(...evidenceCharts(tel, rec, an, w)); };
   $("#dbg-evidence").replaceChildren(...an.evidence.map((e) => {
     const row = el("div", { class: "ev", title: "click to zoom the plots to this window" }, el("span", { class: "muted" }, e.id), el("span", { class: "sig" }, e.signal), el("span", {}, e.observation), el("span", { class: "tw" }, `${e.walk_t_from}–${e.walk_t_to} s`));
     row.onclick = () => { document.querySelectorAll(".ev.active").forEach((x) => x.classList.remove("active")); row.classList.add("active"); drawWin({ t_from: Math.max(tel.columns.t[0], e.t_from - 1), t_to: Math.min(tel.columns.t.at(-1), e.t_to + 1) }); };
@@ -624,8 +805,8 @@ async function refreshHistory() {
   $("#history").replaceChildren(...(runs.length ? runs.map((r) => {
     const badge = r.status === "completed" ? r.verdict : r.status;
     return el("div", { class: "hist", onclick: () => showRun(r.run_id) },
-      el("div", {}, el("div", { class: "name" }, r.name || "(unnamed)"), el("div", { class: "sub" }, `${r.created_at.replace("T", " ").slice(0, 19)} · ${r.run_id}${r.parent_run_id ? " · from " + r.parent_run_id : ""}${r.controller && r.controller !== "none" ? " · controller: " + r.controller : ""}${r.alloy === "uploaded" ? " · in Alloy" : ""}`)),
-      el("span", { class: `badge ${badge}` }, badge + (r.fell ? " · fell" : "")));
+      el("div", {}, el("div", { class: "name" }, el("span", { class: "robot-tag" }, r.robot_kind === "so101" ? "SO-101" : "Go2"), r.name || "(unnamed)"), el("div", { class: "sub" }, `${r.created_at.replace("T", " ").slice(0, 19)} · ${r.run_id}${r.parent_run_id ? " · from " + r.parent_run_id : ""}${r.controller && r.controller !== "none" ? " · controller: " + r.controller : ""}${r.policy ? " · policy: " + r.policy : ""}${r.alloy === "uploaded" ? " · in Alloy" : ""}`)),
+      el("span", { class: `badge ${badge}` }, badge + (r.fell ? " · fell" : "") + (r.failure_kind ? " · " + r.failure_kind.replace(/_/g, " ") : "")));
   }) : [el("p", { class: "muted small" }, "No runs yet.")]));
 }
 
@@ -647,13 +828,27 @@ $("#btn-add-change").onclick = () => { spec.command_schedule.push({ t_s: Math.ro
 $("#btn-apply-json").onclick = () => { try { setSpec(JSON.parse($("#spec-json").value), { prompt: lastPrompt, generation: lastGeneration, parent: parentRun }); } catch (e) { alert("Invalid JSON: " + e.message); } };
 $("#btn-rerun").onclick = () => { if (viewingRun) { setSpec(viewingRun.spec, { prompt: viewingRun.prompt, generation: viewingRun.generation, parent: viewingRun.run_id }); window.scrollTo({ top: 0, behavior: "smooth" }); } };
 
-(async function init() {
-  schema = await api("/api/schema");
-  const presets = await api("/api/presets");
-  $("#examples").replaceChildren(...EXAMPLES.map((t) => el("span", { class: "chip", onclick: () => { $("#prompt").value = t; } }, t.length > 46 ? t.slice(0, 44) + "…" : t)));
+async function switchRobot(kind, { spec: withSpec = null, keepRun = false } = {}) {
+  robotKind = kind; localStorage.setItem("robot", kind); document.body.dataset.robot = kind;
+  document.querySelectorAll(".robot-switch button").forEach((b) => b.classList.toggle("on", b.dataset.robot === kind));
+  schema = await api(`/api/schema?robot=${kind}`);
+  const presets = await api(`/api/presets?robot=${kind}`);
+  const ex = kind === "so101" ? EXAMPLES_ARM : EXAMPLES;
+  $("#examples").replaceChildren(...ex.map((t) => el("span", { class: "chip", onclick: () => { $("#prompt").value = t; } }, t.length > 46 ? t.slice(0, 44) + "…" : t)));
   $("#presets").replaceChildren(el("span", { class: "muted small" }, "presets:"), ...Object.entries(presets).map(([k, s]) => el("span", { class: "chip preset", onclick: () => setSpec(s, { prompt: null }) }, k)));
+  $("#prompt").placeholder = kind === "so101" ? "e.g. Pick up a slippery 2 cm plastic cube and put it on a 4 cm block to the left" : "e.g. A wet loading ramp at 14 degrees, then a strip of broken pavement with a loose crate in the way";
+  robot.visible = kind === "go2"; armGroup.visible = kind === "so101"; envGroup.visible = runGroup.visible = kind === "go2";
+  grid.visible = floor.visible = kind === "go2";
+  if (!keepRun) { viewingRun = null; replay.tel = null; $("#playback").classList.add("hidden"); }
   const want = new URLSearchParams(location.search).get("preset");
-  setSpec(presets[want] || presets.flat);
+  setSpec(withSpec || presets[want] || presets[kind === "so101" ? "standard" : "flat"]);
+  if (kind === "so101") { controls.target.set(0.17, 0.0, 0.04); camera.position.set(0.62, -0.5, 0.42); framedEnd = null; }
+  else { framedEnd = null; frame(derived?.course_end_x); }
+}
+document.querySelectorAll(".robot-switch button").forEach((b) => (b.onclick = () => { if (b.dataset.robot !== robotKind) switchRobot(b.dataset.robot); }));
+
+(async function init() {
+  await switchRobot(robotKind);
   refreshHistory();
   const runParam = new URLSearchParams(location.search).get("run");  // deep link: ?run=<run_id>
   if (runParam) showRun(runParam).then(() => $("#result-card").scrollIntoView()).catch((e) => console.warn("run", e));

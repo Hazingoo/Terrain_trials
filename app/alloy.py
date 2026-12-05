@@ -69,6 +69,15 @@ def ensure_mcap(record: dict) -> tuple[Path, str] | None:
         return None
     import telemetry_mcap as tm
 
+    start = tel.get("start_unix_ns")
+    if not start:
+        a = record.get("antioch") or {}
+        start = int(a["started_at"]) * 1000 if a.get("started_at") else 0  # Antioch timestamps are microseconds
+    if _is_arm(record):
+        out = _run_dir(record) / "artifacts" / "telemetry.local.mcap"
+        tm.write_arm_mcap(tel, str(out), start_unix_ns=start)
+        record.setdefault("artifacts", {})["telemetry.local.mcap"] = str(out.relative_to(_run_dir(record)))
+        return out, "local"
     spec = ts.parse(record["spec"])
     cols = tel["columns"]
     if "surface_kind" not in cols:  # telemetry v1: add the environment columns from the spec
@@ -85,6 +94,10 @@ def ensure_mcap(record: dict) -> tuple[Path, str] | None:
     return out, "local"
 
 
+def _is_arm(record: dict) -> bool:
+    return record.get("robot_kind") == "so101" or (record.get("spec") or {}).get("robot") == "so101"
+
+
 def controller_label(cfg: dict | None) -> str:
     import controller as ctl
 
@@ -92,14 +105,23 @@ def controller_label(cfg: dict | None) -> str:
     return "none" if c.is_identity() else (c.label or "custom")
 
 
+def policy_text(record: dict) -> str:
+    pol = record.get("policy") or {}
+    if not pol or pol.get("id") in (None, "builtin"):
+        return "Isaac Sim's pretrained Go2FlatTerrainPolicy (unmodified)"
+    return f"an uploaded policy '{pol.get('name')}' (id {pol.get('id')}, policy.pt sha256 {((pol.get('sha256') or {}).get('policy.pt') or '')[:12]})"
+
+
 def metadata(record: dict) -> dict:
     """Flat key-value metadata for the sidecar (each key becomes an Alloy mission filter)."""
+    if _is_arm(record):
+        return _arm_metadata(record)
     r = record.get("results") or {}
     fall = r.get("fall") or {}
     ctl = record.get("controller") or {}
     a = record.get("antioch") or {}
     md = {
-        "source": "terrain-trials", "robot": "Unitree Go2", "policy": "Go2FlatTerrainPolicy (Isaac Sim pretrained, unmodified)",
+        "source": "terrain-trials", "robot": "Unitree Go2", "policy": policy_text(record), "policy_id": (record.get("policy") or {}).get("id") or "builtin",
         "run_id": record["run_id"], "parent_run_id": record.get("parent_run_id") or "", "verdict": record.get("verdict") or "",
         "fell": bool(r.get("fell")), "fall_reason": fall.get("reason") or "", "fall_walk_t_s": fall.get("walk_t"),
         "fall_x_m": fall.get("x"), "fall_y_m": fall.get("y"), "reached_goal": bool(r.get("reached_goal")),
@@ -157,6 +179,8 @@ def upload(record: dict) -> dict:
 
 def brief(record: dict) -> str:
     """The investigation request for Alloy, built from the run's recorded facts (no local hypotheses)."""
+    if _is_arm(record):
+        return _arm_brief(record)
     r = record.get("results") or {}
     fall = r.get("fall") or {}
     up = ((record.get("alloy") or {}).get("upload") or {})
@@ -168,7 +192,7 @@ def brief(record: dict) -> str:
 
 Recording: {where}. It was uploaded through the Storage SDK and is not a mission; read it from Storage (the alloy.mesh tables, matching the file's r2_key).
 Run: terrain-trials {record['run_id']} (Antioch scenario run {(record.get('antioch') or {}).get('scenario_run_id')})
-Robot: Unitree Go2 running Isaac Sim's pretrained, blind (proprioceptive-only) Go2FlatTerrainPolicy, which tracks a body-frame velocity command [vx, vy, wz]. Simulated in Isaac Sim 6.0.1 ({(r.get('physics') or {}).get('engine', 'physx')}) on Antioch.
+Robot: Unitree Go2 running {policy_text(record)}: a blind (proprioceptive-only) locomotion policy behind Isaac Sim's Go2FlatTerrainPolicy wrapper, which tracks a body-frame velocity command [vx, vy, wz]. Simulated in Isaac Sim 6.0.1 ({(r.get('physics') or {}).get('engine', 'physx')}) on Antioch.
 Outcome: {record.get('verdict')}. {fall_txt}
 Environment spec (metres, degrees; robot starts at the origin facing +x, +y is left):
 {json.dumps(record['spec'], separators=(',', ':'))}
@@ -194,7 +218,7 @@ End your answer with a JSON block in exactly this shape so it can be imported:
 ```"""
 
 
-def parse_investigation(text: str) -> dict | None:
+def parse_investigation(text: str, robot: str = "go2") -> dict | None:
     """The last JSON object in the answer (fenced or bare), restricted to the documented fields."""
     blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
     candidates = blocks[::-1] or [text[text.find("{"): text.rfind("}") + 1]] if "{" in text else blocks
@@ -207,9 +231,12 @@ def parse_investigation(text: str) -> dict | None:
             out = {k: obj[k] for k in INVESTIGATION_FIELDS if k in obj}
             for ch in out.get("controller_changes") or []:  # keep only knobs the controller has
                 if isinstance(ch, dict) and isinstance(ch.get("controller"), dict):
-                    import controller as ctl
-
-                    allowed = set(ctl.ControllerConfig.model_fields)
+                    if robot == "so101":
+                        import arm_controller as ctl
+                        allowed = set(ctl.ArmControllerConfig.model_fields)
+                    else:
+                        import controller as ctl
+                        allowed = set(ctl.ControllerConfig.model_fields)
                     ch["controller"] = {k: v for k, v in ch["controller"].items() if k in allowed}
                     try:
                         ctl.parse(ch["controller"])
@@ -221,9 +248,70 @@ def parse_investigation(text: str) -> dict | None:
     return None
 
 
-def investigation_entry(text: str, report_url: str | None, source: str) -> dict:
-    parsed = parse_investigation(text)
+def investigation_entry(text: str, report_url: str | None, source: str, robot: str = "go2") -> dict:
+    parsed = parse_investigation(text, robot)
     url = (report_url or "").strip() or (parsed or {}).get("report_url") or None
     if url and not re.match(r"^https?://", url):
         url = None
     return {"received_at": _now(), "source": source, "report_url": url, "text": text, "parsed": parsed}
+
+
+# ── SO-101 arm runs ─────────────────────────────────────────────────────────
+
+def _arm_metadata(record: dict) -> dict:
+    import arm_controller as actl
+    import arm_spec as asp
+
+    r = record.get("results") or {}
+    a = record.get("antioch") or {}
+    spec = record["spec"]
+    md = {
+        "source": "terrain-trials", "robot": "SO-101 arm", "robot_kind": "so101", "task": "pick and place",
+        "policy": "scripted pick-and-place (IK + joint-space moves), no learned policy",
+        "run_id": record["run_id"], "parent_run_id": record.get("parent_run_id") or "", "verdict": record.get("verdict") or "",
+        "success": bool(r.get("success")), "failure_kind": r.get("failure_kind") or "", "lifted": bool(r.get("lifted")),
+        "drops": r.get("drops"), "final_target_dist_m": r.get("final_target_dist_m"), "max_slip_m": r.get("max_slip_m"),
+        "cube_size_m": spec["cube"]["size_m"], "cube_mass_kg": spec["cube"]["mass_kg"], "cube_friction": spec["cube"]["friction"],
+        "table_friction": spec["table"]["friction"], "platform_height_m": spec["target"]["platform_height_m"],
+        "spec_name": spec.get("name"), "spec_hash": record.get("spec_hash"), "engine": "physx",
+        "controller": actl.label(record.get("controller")), "controller_json": json.dumps(record.get("controller") or {}, sort_keys=True),
+        "simulator": "Isaac Sim 6.0.1 on Antioch", "antioch_scenario_run_id": a.get("scenario_run_id") or "",
+        "antioch_scenario": a.get("scenario") or "", "prompt": (record.get("prompt") or "")[:500],
+        "spec_json": asp.canonical_json(asp.parse(spec)),
+    }
+    return {k: v for k, v in md.items() if v is not None}
+
+
+def _arm_brief(record: dict) -> str:
+    r = record.get("results") or {}
+    up = ((record.get("alloy") or {}).get("upload") or {})
+    where = (f"Alloy Storage key prefix `{up['prefix']}` (files: telemetry.mcap, run_metadata.json)"
+             if up.get("prefix") else "not uploaded yet: attach runs/" + record["run_id"] + "/alloy/telemetry.mcap")
+    return f"""Investigate this robot simulation failure using the recorded telemetry, and write it up as an Alloy report.
+
+Recording: {where}. It was uploaded through the Storage SDK and is not a mission; read it from Storage (the alloy.mesh tables, matching the file's r2_key).
+Run: terrain-trials {record['run_id']} (Antioch scenario run {(record.get('antioch') or {}).get('scenario_run_id')})
+Robot: SO-101 5-DOF arm with a one-jaw gripper (NVIDIA's Isaac Sim 6.0 asset), simulated with PhysX in Isaac Sim 6.0.1 on Antioch. No learned policy: a scripted pick-and-place controller (top-down IK for descend/lift/lower, joint-space interpolation for transport) sends joint position targets. The grasp is contact-only (friction); nothing attaches the cube to the gripper.
+Outcome: {record.get('verdict')}; failure kind: {r.get('failure_kind')}; final distance to target {r.get('final_target_dist_m')} m (tolerance {r.get('tolerance_m')} m); lifted: {r.get('lifted')}; drops: {r.get('drops')}; max slip in the jaws {r.get('max_slip_m')} m.
+Task spec (robot frame: x forward, y left, metres/kg; the simulator world has the robot facing -y, world = (y, -x)):
+{json.dumps(record['spec'], separators=(',', ':'))}
+Controller settings: {json.dumps(record.get('controller') or {})}
+
+MCAP topics (JSON messages, 60 Hz): /so101/joint_states (5 arm joints + gripper: position, target, velocity, effort), /so101/grasp_site (commanded vs measured grasp point, tracking error, model mismatch), /so101/gripper (angle, command, effort), /object/cube (pose, tilt, speed, height above its support, distance to the grasp site and to the target, held), /task/phase (settle, to_pregrasp, descend, refine, close, lift, transport, lower, release, retreat), /environment/spec, /events, /run/result.
+
+Please determine, citing the telemetry:
+1. When the failure occurred (and when it started to develop).
+2. What caused or contributed to it.
+3. Which signals and time windows support the explanation.
+4. What changes to the scripted controller would improve it. Available knobs: open_deg, squeeze_deg, grip_gain_scale, approach_height_m, lift_height_m, move_speed, descend_speed, close_dwell_s, refine.
+5. Which follow-up experiments to run.
+
+End your answer with a JSON block in exactly this shape so it can be imported:
+```json
+{{"failure_time_s": <sim time in s>, "summary": "<one paragraph>",
+ "causes": [{{"title": "...", "detail": "..."}}],
+ "evidence": [{{"signal": "<topic/field>", "observation": "...", "t_from": <s>, "t_to": <s>}}],
+ "controller_changes": [{{"title": "...", "controller": {{"squeeze_deg": 20, "move_speed": 0.4}}, "rationale": "..."}}],
+ "follow_up_experiments": [{{"title": "...", "rationale": "..."}}],
+ "report_url": "<link to the Alloy report>"}}
+```"""

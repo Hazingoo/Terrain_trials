@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Terrain Trials</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="shrink.css">
   <script type="importmap">
     {"imports": {"three": "./vendor/three.module.js",
                  "three/addons/controls/": "./vendor/",
@@ -17,8 +18,13 @@
       <span class="logo">◢◤</span>
       <div>
         <h1>Terrain Trials</h1>
-        <p>Describe a hostile place. A pretrained Unitree Go2 walks it in Isaac Sim on Antioch.</p>
+        <p class="go2-only">Describe a hostile place. A pretrained Unitree Go2 walks it in Isaac Sim on Antioch.</p>
+        <p class="arm-only">Describe a tabletop task. An SO-101 arm picks the cube up and places it, in Isaac Sim on Antioch.</p>
       </div>
+    </div>
+    <div class="robot-switch" role="tablist" aria-label="Robot">
+      <button data-robot="go2" role="tab">Unitree Go2 · terrain</button>
+      <button data-robot="so101" role="tab">SO-101 arm · pick &amp; place</button>
     </div>
     <div class="pills"><span id="pill-openai" class="pill">OpenAI …</span><span id="pill-antioch" class="pill">Antioch …</span></div>
   </header>
@@ -26,7 +32,7 @@
   <main>
     <section class="col left">
       <div class="card">
-        <h2>1 · Describe the environment</h2>
+        <h2><span class="go2-only">1 · Describe the environment</span><span class="arm-only">1 · Describe the task</span></h2>
         <textarea id="prompt" rows="4" placeholder="e.g. A wet loading ramp at 14 degrees, then a strip of broken pavement with a loose crate in the way"></textarea>
         <div class="row">
           <button id="btn-generate" class="primary">Generate spec</button>
@@ -38,12 +44,19 @@
       </div>
 
       <div class="card">
-        <div class="row between"><h2>2 · Environment spec</h2><span id="spec-hash" class="mono muted"></span></div>
+        <div class="row between"><h2><span class="go2-only">2 · Environment spec</span><span class="arm-only">2 · Task spec</span></h2><span id="spec-hash" class="mono muted"></span></div>
         <input id="spec-name" class="title-input" placeholder="name">
         <p id="spec-desc" class="muted small"></p>
         <div id="spec-errors" class="errors hidden"></div>
         <div id="spec-warnings" class="warnings"></div>
 
+        <div class="arm-only" id="arm-editor">
+          <h3>Table &amp; run</h3><div class="grid" id="arm-globals"></div>
+          <h3>Cube</h3><div class="grid" id="arm-cube"></div>
+          <h3>Target</h3><div class="grid" id="arm-target"></div>
+          <p class="muted small">Robot frame: x forward from the arm's base, y to its left, metres. The cube and target must be 0.12–0.31 m from the base.</p>
+        </div>
+        <div class="go2-only">
         <h3>Ground &amp; run</h3>
         <div class="grid" id="globals"></div>
         <h3>Velocity command</h3>
@@ -58,6 +71,7 @@
             <button id="btn-add-feature" class="ghost small">+ add</button></div>
         </div>
         <div id="features"></div>
+        </div>
 
         <details><summary>Raw JSON</summary>
           <textarea id="spec-json" rows="14" class="mono"></textarea>
@@ -66,8 +80,21 @@
       </div>
 
       <div class="card run-card">
+        <p class="arm-only muted small">The SO-101 runs a scripted pick-and-place controller (inverse kinematics + joint-space moves) with a friction-only grasp. There is no learned policy to upload; retests change the controller settings.</p>
+        <div class="policy-box go2-only">
+          <div class="row between"><label for="policy-select" class="small muted">Robot policy</label><span id="policy-info" class="small muted"></span></div>
+          <select id="policy-select"></select>
+          <details id="policy-upload"><summary class="small">Upload a policy</summary>
+            <p class="muted small">A TorchScript <span class="mono">.pt</span> plus the Isaac Lab <span class="mono">env.yaml</span> it was trained with. It runs behind Isaac Sim's Go2FlatTerrainPolicy wrapper, so it must take the same 48-value observation and output 12 joint position targets.
+              Start from NVIDIA's built-in Go2 policy (Isaac Sim 6.0): <span id="policy-downloads"></span></p>
+            <label class="small">policy (.pt) <input type="file" id="policy-file" accept=".pt,.jit,.ts"></label>
+            <label class="small">env config (.yaml) <input type="file" id="policy-env" accept=".yaml,.yml"></label>
+            <input id="policy-name" placeholder="name, e.g. go2 rough-terrain v3">
+            <div class="row"><button id="btn-upload-policy" class="ghost small">Upload</button><span id="policy-status" class="muted small"></span></div>
+          </details>
+        </div>
         <button id="btn-run" class="primary big">▶ Run on Antioch</button>
-        <p class="muted small">Submits <span class="mono">terrain_trial</span> to a remote GPU session. Isaac Sim boot + walk usually takes a few minutes.</p>
+        <p class="muted small">Submits <span class="mono go2-only">terrain_trial_physx</span><span class="mono arm-only">arm_trial_physx</span> to a remote GPU session. Isaac Sim boot + the trial usually takes a few minutes.</p>
       </div>
     </section>
 
@@ -80,8 +107,10 @@
           <input id="scrub" type="range" min="0" max="1" value="0" step="0.02">
           <span id="scrub-label" class="mono small muted"></span>
         </div>
-        <p class="muted small">Robot shown: a Unitree Go1 model (display only). The simulated robot is Isaac Sim's pretrained Go2; replays move this model along the Go2's recorded telemetry.</p>
-        <div class="legend"><span><i style="background:#d98c40"></i>ramp</span><span><i style="background:#8c99b3"></i>stairs</span><span><i style="background:#bf4d4d"></i>static box</span><span><i style="background:#f2bf33"></i>loose box</span><span><i style="background:#73bff2"></i>friction patch</span><span><i style="background:#80736a"></i>rough</span><span><i style="background:#39d98a"></i>goal</span><span><i style="background:#ff4d6d"></i>path / fall</span></div>
+        <p class="muted small go2-only">Robot shown: a Unitree Go1 model (display only). The simulated robot is Isaac Sim's pretrained Go2; replays move this model along the Go2's recorded telemetry.</p>
+        <p class="muted small arm-only">The arm is drawn from its kinematic model (links as sticks) at the start pose; replays pose it with the recorded joint angles and move the cube along its recorded pose.</p>
+        <div class="legend arm-only"><span><i style="background:#d9573f"></i>cube</span><span><i style="background:#39d98a"></i>target (tolerance)</span><span><i style="background:#73829a"></i>block</span><span><i style="background:#b4bbc8"></i>SO-101</span><span><i style="background:#f2bf33"></i>grasp site</span></div>
+        <div class="legend go2-only"><span><i style="background:#d98c40"></i>ramp</span><span><i style="background:#8c99b3"></i>stairs</span><span><i style="background:#bf4d4d"></i>static box</span><span><i style="background:#f2bf33"></i>loose box</span><span><i style="background:#73bff2"></i>friction patch</span><span><i style="background:#80736a"></i>rough</span><span><i style="background:#39d98a"></i>goal</span><span><i style="background:#ff4d6d"></i>path / fall</span></div>
       </div>
 
       <div class="card" id="result-card">
@@ -114,7 +143,7 @@
         <div id="dbg-evidence" class="evidence"></div>
         <div id="dbg-charts" class="charts"></div>
         <h3>Recommended controller changes</h3>
-        <p class="muted small">Command-level corrections around the unchanged pretrained policy (no retraining). Applying one reruns the identical environment on Antioch.</p>
+        <p class="muted small"><span class="go2-only">Command-level corrections around the unchanged pretrained policy (no retraining).</span><span class="arm-only">Changes to the scripted controller's grip, heights and speeds (no learning).</span> Applying one reruns the identical environment on Antioch.</p>
         <div id="dbg-recs"></div>
         <h3>Follow-up experiments</h3>
         <div id="dbg-exps"></div>
@@ -141,5 +170,6 @@
     </section>
   </main>
   <script type="module" src="app.js"></script>
+  <script type="module" src="shrink.js"></script>
 </body>
 </html>

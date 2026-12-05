@@ -148,3 +148,82 @@ def read_summary(path: str) -> dict:
             d["count"] += 1
             d["end_ns"] = max(d["end_ns"], message.log_time)
     return out
+
+
+# ── SO-101 arm (terrain-trials.arm-telemetry/v1) ────────────────────────────
+
+ARM_TOPICS = {
+    "/so101/joint_states": ("terrain_trials.ArmJointStates", {
+        "type": "object", "properties": {
+            "t": _NUM, "name": {"type": "array", "items": {"type": "string"}},
+            "position": {"type": "array", "items": _NUM}, "target": {"type": "array", "items": _NUM},
+            "velocity": {"type": "array", "items": _NUM}, "effort": {"type": "array", "items": _NUM}}}),
+    "/so101/grasp_site": ("terrain_trials.GraspSite", {
+        "type": "object", "properties": {k: _NUM for k in (
+            "t", "cmd_x", "cmd_y", "cmd_z", "x", "y", "z", "tracking_err_m", "fk_err_m")}}),
+    "/so101/gripper": ("terrain_trials.Gripper", {
+        "type": "object", "properties": {k: _NUM for k in ("t", "angle_deg", "cmd_deg", "effort")}}),
+    "/object/cube": ("terrain_trials.Cube", {
+        "type": "object", "properties": {k: _NUM for k in (
+            "t", "x", "y", "z", "tilt_deg", "yaw_deg", "speed", "height_above_support_m", "dist_to_grasp_site_m",
+            "dist_to_target_xy_m")} | {"held": {"type": "boolean"}}}),
+    "/task/phase": ("terrain_trials.TaskPhase", {"type": "object", "properties": {"t": _NUM, "phase": {"type": "string"}}}),
+    "/environment/spec": ("terrain_trials.ArmTaskSpec", {"type": "object"}),
+    "/events": ("terrain_trials.Event", {"type": "object", "properties": {"type": {"type": "string"}, "t": _NUM, "phase": {"type": "string"}}}),
+    "/run/result": ("terrain_trials.RunResult", {"type": "object"}),
+}
+
+
+def write_arm_mcap(payload: dict, path: str, *, start_unix_ns: int | None = None) -> dict:
+    """Write an arm telemetry.json dict to MCAP. Returns {topic: message_count}."""
+    from mcap.writer import CompressionType, Writer
+
+    cols = payload["columns"]
+    n = len(cols["t"])
+    t0_ns = int(start_unix_ns if start_unix_ns is not None else payload.get("start_unix_ns") or 0)
+    stamp = lambda t: t0_ns + int(round(float(t) * 1e9))  # noqa: E731
+    joints = payload.get("joints") or {}
+    counts: dict[str, int] = {}
+    with open(path, "wb") as fh:
+        w = Writer(fh, compression=CompressionType.NONE)
+        w.start(profile="", library="terrain-trials telemetry_mcap")
+        ch = {}
+        for topic, (name, schema) in ARM_TOPICS.items():
+            sid = w.register_schema(name=name, encoding=SCHEMA_ENCODING, data=json.dumps(schema).encode())
+            ch[topic] = w.register_channel(topic=topic, message_encoding=MESSAGE_ENCODING, schema_id=sid)
+            counts[topic] = 0
+
+        def emit(topic, t, msg):
+            ns = stamp(t)
+            w.add_message(ch[topic], log_time=ns, publish_time=ns, sequence=counts[topic], data=json.dumps(msg, separators=(",", ":")).encode())
+            counts[topic] += 1
+
+        w.add_metadata("terrain_trials", {"robot": "so101", "spec_hash": str((payload.get("derived") or {}).get("spec_hash", "")),
+                                          "spec_name": str((payload.get("spec") or {}).get("name", "")),
+                                          "rate_hz": str(payload.get("rate_hz", "")), "telemetry_schema": str(payload.get("schema", ""))})
+        emit("/environment/spec", cols["t"][0] if n else 0.0,
+             {"spec": payload.get("spec"), "derived": payload.get("derived"), "controller": payload.get("controller"), "frames": payload.get("frames")})
+        last_phase = None
+        for i in range(n):
+            t = cols["t"][i]
+            g = lambda k, d=0.0: _col(cols, k, i, d)  # noqa: E731
+            if joints.get("position") and i < len(joints["position"]):
+                eff = joints.get("effort") or []
+                emit("/so101/joint_states", t, {"t": t, "name": joints["names"], "position": joints["position"][i],
+                                                "target": (joints.get("target") or [[]] * n)[i], "velocity": joints["velocity"][i],
+                                                "effort": (eff[i] if i < len(eff) and eff[i] is not None else [])})
+            emit("/so101/grasp_site", t, {"t": t, "cmd_x": g("site_cmd_x"), "cmd_y": g("site_cmd_y"), "cmd_z": g("site_cmd_z"),
+                                          "x": g("site_x"), "y": g("site_y"), "z": g("site_z"), "tracking_err_m": g("site_err"), "fk_err_m": g("fk_err")})
+            emit("/so101/gripper", t, {"t": t, "angle_deg": g("gripper_deg"), "cmd_deg": g("gripper_cmd_deg"), "effort": g("gripper_effort")})
+            emit("/object/cube", t, {"t": t, "x": g("cube_x"), "y": g("cube_y"), "z": g("cube_z"), "tilt_deg": g("cube_tilt_deg"),
+                                     "yaw_deg": g("cube_yaw_deg"), "speed": g("cube_speed"), "height_above_support_m": g("cube_height"),
+                                     "dist_to_grasp_site_m": g("cube_site_dist"), "dist_to_target_xy_m": g("target_dist_xy"), "held": bool(g("held", 0))})
+            ph = g("phase", "")
+            if ph != last_phase:
+                emit("/task/phase", t, {"t": t, "phase": ph})
+                last_phase = ph
+        for ev in payload.get("events") or []:
+            emit("/events", ev.get("t", 0.0), ev)
+        emit("/run/result", cols["t"][-1] if n else 0.0, {"results": payload.get("results"), "checks": payload.get("checks")})
+        w.finish()
+    return counts

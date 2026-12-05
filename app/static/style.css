@@ -116,3 +116,14 @@ a { color: var(--accent); margin-left: 8px; }
 #alloy-manual textarea, #alloy-manual input { margin-top: 6px; }
 .alloy-box .tools { color: var(--muted, #8b98a8); font-size: 11px; margin-top: 4px; }
 .alloy-box .step { color: #f2bf33; }
+.policy-box { margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }
+.policy-box select, .policy-box input[type=text], .policy-box input:not([type]) { width: 100%; }
+.policy-box label { display: block; margin: 4px 0; }
+.policy-box a { margin-right: 8px; }
+
+/* robot switch */
+body[data-robot="go2"] .arm-only, body[data-robot="so101"] .go2-only { display: none !important; }
+.robot-switch { display: flex; border: 1px solid var(--line, #263241); border-radius: 999px; overflow: hidden; }
+.robot-switch button { background: transparent; border: 0; border-radius: 0; padding: 6px 14px; color: var(--muted, #8b98a8); font-size: 13px; cursor: pointer; }
+.robot-switch button.on { background: var(--accent, #5b9dff); color: #fff; }
+.robot-tag { font-size: 10px; border: 1px solid var(--line, #263241); border-radius: 4px; padding: 0 4px; margin-right: 4px; color: var(--muted, #8b98a8); }

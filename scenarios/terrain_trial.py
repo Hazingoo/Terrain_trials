@@ -145,6 +145,7 @@ SPEC_PARAM = antioch.param(ts.preset_json("flat"), description="EnvironmentSpec 
 LABEL_PARAM = antioch.param("", description="Free-form label from the web app (its local run id)")
 BINDING_PARAM = antioch.param("physics", description="Terrain material binding purpose: 'physics' or 'all' (diagnostic)")
 CONTROLLER_PARAM = antioch.param("{}", description="ControllerConfig JSON (see scenarios/controller.py); {} = plain scheduled command")
+POLICY_PARAM = antioch.param("", description='Uploaded policy: {"id","path","sha256":{"policy.pt","env.yaml"}} JSON; "" = Isaac Sim built-in')
 
 
 @antioch.scenario(tags=["terrain"], config=CONFIG, cases=_CASES)
@@ -154,9 +155,10 @@ def terrain_trial(
     run_label: str = LABEL_PARAM,
     material_binding: Literal["physics", "all"] = BINDING_PARAM,
     controller_json: str = CONTROLLER_PARAM,
+    policy_json: str = POLICY_PARAM,
 ) -> None:
     """Walk the pretrained Go2 through a spec-defined environment and judge the attempt (Newton, as unitree_walk)."""
-    _trial(run, spec_json, run_label, material_binding, "newton", controller_json)
+    _trial(run, spec_json, run_label, material_binding, "newton", controller_json, policy_json)
 
 
 @antioch.scenario(tags=["terrain-physx"], config=CONFIG_PHYSX,
@@ -167,6 +169,7 @@ def terrain_trial_physx(
     run_label: str = LABEL_PARAM,
     material_binding: Literal["physics", "all"] = BINDING_PARAM,
     controller_json: str = CONTROLLER_PARAM,
+    policy_json: str = POLICY_PARAM,
 ) -> None:
     """The same trial on PhysX: the web app's default engine.
 
@@ -175,7 +178,7 @@ def terrain_trial_physx(
     1aeacef3 with an all-purpose binding). On PhysX the same iced ramp sends the Go2 sliding back
     ~5 m (run 2143d48b) while mu 1.0 is climbed (run ff1f8b59).
     """
-    _trial(run, spec_json, run_label, material_binding, "physx", controller_json)
+    _trial(run, spec_json, run_label, material_binding, "physx", controller_json, policy_json)
 
 
 def _import_mcap() -> bool:
@@ -234,7 +237,32 @@ def _foot_contact_sensors(stage):
     return sensors
 
 
-def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: str, controller_json: str = "{}") -> None:
+def _resolve_policy(policy_json: str) -> dict | None:
+    """An uploaded policy synced with the project source (policies/<id>/), checked against its hashes."""
+    if not (policy_json or "").strip():
+        return None
+    import hashlib
+    import os
+
+    ref = json.loads(policy_json)
+    rel = str(ref["path"])
+    if not rel.startswith("policies/") or ".." in rel:
+        raise ValueError(f"policy path must be under policies/: {rel!r}")
+    base = os.path.join(os.environ.get("ANTIOCH_PROJECT_DIR", "/workspace/project"), rel)
+    files = {}
+    for name in ("policy.pt", "env.yaml"):
+        path = os.path.join(base, name)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"uploaded policy file {rel}/{name} did not reach the session; is policies/ gitignored or excluded from sync?")
+        digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        want = (ref.get("sha256") or {}).get(name)
+        if want and digest != want:
+            raise ValueError(f"{rel}/{name} sha256 {digest[:12]} does not match the uploaded {want[:12]}")
+        files[name] = path
+    return {"id": ref.get("id"), "name": ref.get("name"), "path": rel, "policy_path": files["policy.pt"], "env_config_path": files["env.yaml"]}
+
+
+def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: str, controller_json: str = "{}", policy_json: str = "") -> None:
     import isaacsim.core.experimental.utils.stage as stage_utils
     import numpy as np
     from isaacsim.core.simulation_manager import SimulationManager
@@ -290,7 +318,13 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
     # ── The spec's environment ──────────────────────────────────────────────
     _build_environment(stage, spec, logger, material_binding)
 
-    go2 = Go2FlatTerrainPolicy(prim_path="/World/Go2", position=[0.0, 0.0, 0.50])
+    policy = _resolve_policy(policy_json)
+    if policy:  # same robot wrapper (observation and action layout), different weights and env config
+        logger.info(f"loading uploaded policy {policy['id']} ({policy['name']}) from {policy['path']}")
+        go2 = Go2FlatTerrainPolicy(prim_path="/World/Go2", position=[0.0, 0.0, 0.50],
+                                   policy_path=policy["policy_path"], env_config_path=policy["env_config_path"])
+    else:
+        go2 = Go2FlatTerrainPolicy(prim_path="/World/Go2", position=[0.0, 0.0, 0.50])
     contact_sensors = _foot_contact_sensors(stage) if engine == "physx" else []
     world.reset()
 
@@ -578,7 +612,9 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
         "total_yaw_deg": round(math.degrees(total_yaw), 1),
         "collider_count": derived["collider_count"],
         "physics": {"engine": engine, "material_binding": material_binding, "physics_dt": PHYSICS_DT, "render_dt": RENDER_DT},
-        "policy": "isaacsim.robot.policy.examples Go2FlatTerrainPolicy (pretrained, unmodified)",
+        "policy": ("isaacsim.robot.policy.examples Go2FlatTerrainPolicy (pretrained, unmodified)" if not policy else
+                   f"Go2FlatTerrainPolicy wrapper with uploaded policy {policy['id']} ({policy['name']})"),
+        "policy_id": policy["id"] if policy else "builtin",
         "controller": cfg.model_dump(mode="json"),
         "max_lateral_offset_m": round(max_lat, 3),
         "telemetry_signals": {"joints": len(joint_names), "contact_sensors": len(contact_sensors),

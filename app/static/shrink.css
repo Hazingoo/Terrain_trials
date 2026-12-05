@@ -1,0 +1,19 @@
+/* "Simplest failing scene" card (shrink.js). Uses the variables from style.css. */
+.pill.pending { color: #9cc0ff; border-color: #263a5c; }
+.pill.warn { color: var(--warn); border-color: #5c4a1f; }
+.pill.muted { color: var(--muted); }
+#shrink-card .pill { margin-left: 8px; }
+.shrink-form { margin-top: 10px; }
+.shrink-form label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.shrink-budget { width: 70px; padding: 4px 8px; }
+.shrink-check input { width: auto; }
+.shrink-ladder { list-style: none; margin: 12px 0; padding: 0; counter-reset: step; }
+.shrink-ladder li { position: relative; padding: 8px 10px 8px 30px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 6px; background: #121820; }
+.shrink-ladder li::before { counter-increment: step; content: counter(step); position: absolute; left: 9px; top: 9px; font-size: 11px; color: var(--muted); }
+.shrink-ladder li.minimal { border-color: #6b2333; background: #1d1218; }
+.shrink-ladder li.here { outline: 1px solid var(--accent); }
+.shrink-bar { height: 5px; background: var(--panel2); border-radius: 3px; margin: 6px 0 4px; overflow: hidden; }
+.shrink-bar i { display: block; height: 100%; background: var(--bad); border-radius: 3px; }
+.shrink-cand { display: flex; gap: 8px; align-items: center; padding: 4px 0; font-size: 12px; }
+.shrink-cand .pill { margin-left: 0; min-width: 70px; text-align: center; }
+.shrink-log { margin-top: 10px; }
