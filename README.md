@@ -5,10 +5,6 @@ spec, Antioch builds it in Isaac Sim on a remote GPU, and Isaac Sim's **pretrain
 locomotion policy** walks through it. You get a pass/fail verdict, a video, 50 Hz telemetry and a
 structured run record. Then you can edit the environment and rerun the same robot.
 
-Inspired by [Nemesis](../nemesis) (natural language → validated physics program → adversarial
-robot test), rebuilt on [Antioch](../antioch-examples) instead of MuJoCo/JAX. Nothing simulates
-locally, so it runs on an Apple Silicon laptop.
-
 ```
 prompt ──OpenAI──▶ EnvironmentSpec JSON ──pydantic──▶ validated spec ──antioch.Client──▶ terrain_trial (Isaac Sim, remote)
    ▲                  (repair loop on errors)            │ 3D preview                       │ Go2FlatTerrainPolicy (unmodified)
