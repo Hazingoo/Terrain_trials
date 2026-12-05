@@ -19,6 +19,11 @@ prompt ──OpenAI──▶ EnvironmentSpec JSON ──pydantic──▶ valida
 | `scenarios/reference_walk.py` | An **unchanged copy** of `antioch-examples/isaac-sim-6.0.1/unitree/walk.py`. This is the baseline. |
 | `scenarios/terrain_spec.py` | The spec: pydantic models for ramps, stairs, boxes (static or loose), friction patches and rough ground, plus the velocity command and success criteria. It also produces deterministic geometry (oriented boxes) and the terrain-height function. The same file runs locally (validation, preview) and remotely (building the world, fall check). |
 | `scenarios/terrain_trial.py` | The Antioch scenarios `terrain_trial` (Newton) and `terrain_trial_physx` (PhysX, used by the app). The robot, policy and control loop are copied exactly from `walk.py`. They add the spec's colliders and physics materials, a command schedule, telemetry, fall detection, checks, an MP4 and snapshots. Every preset is a case. |
+| `scenarios/controller.py` | Optional command-level controller between the command schedule and the unchanged policy: heading hold, lateral line hold, speed scale, tilt slowdown. The default is the identity. |
+| `scenarios/telemetry_mcap.py` | Telemetry → MCAP (JSON messages with JSON Schemas). Runs on Antioch, and locally as a fallback. |
+| `app/analysis.py` | Deterministic failure analysis from the recorded telemetry: when, causes with evidence windows, controller recommendations, follow-up experiments, and comparison metrics. |
+| `app/alloy.py` | Alloy: stages `telemetry.mcap` + `run_metadata.json`, uploads them with `alloy-sdk`, builds the investigation brief, imports Alloy's answer. |
+| `tools/alloy_investigation.py` | For an AI tool signed in to Alloy's MCP: print a run's brief, post the investigation back to the app. |
 | `app/llm.py` | OpenAI call: JSON mode, with the spec's JSON Schema in the prompt. The answer is validated with pydantic, and up to 2 repair rounds feed the validation errors back to the model. |
 | `app/runner.py` | Submits through `antioch.Client().scenario.run(...)`, follows the run, downloads its artifacts, and writes `runs/<id>/run.json` plus a line in `runs/index.jsonl`. |
 | `app/server.py`, `app/static/` | FastAPI and a no-build web UI (three.js is vendored). |
@@ -31,7 +36,7 @@ prompt ──OpenAI──▶ EnvironmentSpec JSON ──pydantic──▶ valida
 cd terrain-trials
 uv sync
 uv run antioch auth login              # browser sign-in, first time only
-cp .env.example .env                   # then set OPENAI_API_KEY (and optionally OPENAI_MODEL)
+cp .env.example .env                   # then set OPENAI_API_KEY, and ALLOY_API_KEY + ALLOY_DATA_URL for uploads
 ```
 
 The SDK is `antioch-sim` 0.6.x. The examples' `uv.lock` pins 0.3.44, but `walk.py` itself uses
@@ -109,7 +114,41 @@ run stops 1 s later.
 on flat ground. Steps and obstacles are deliberately out of its training distribution, so failures
 on them are expected results, not bugs.
 
-## Run records (for Alloy)
+## Alloy debugging loop
+
+Generate environment → run on Antioch → detect the failure → send telemetry to Alloy → investigate →
+apply a controller change → rerun the identical environment → compare.
+
+1. **Telemetry.** `terrain_trial` records at 50 Hz: base pose, linear and angular velocity, roll/pitch/yaw,
+   tilt, clearance over the terrain under the feet, scheduled and sent command, controller errors, the 12
+   joint positions/velocities/efforts, per-foot contact forces (PhysX contact sensors, when they report)
+   and the surface (feature, part, friction) under the robot. It writes `telemetry.json` (schema v2) and
+   `telemetry.mcap`, which the runner downloads with the other Antioch artifacts. If the engine image cannot
+   load the `mcap` package, the app converts `telemetry.json` to MCAP locally.
+2. **Upload.** When a run fails (or on request), `runs/<id>/alloy/` (`telemetry.mcap` + `run_metadata.json`)
+   is uploaded with `alloy-sdk` to `uploads/sdk-uploads/terrain-trials/<run_id>/`. Every metadata key
+   becomes a mission filter. Alloy's docs say new MCAP uploads become missions in organisations with Storage
+   and the Agent Platform; they do not confirm this for SDK uploads.
+3. **Investigation.** Alloy's agent is reachable through its MCP server (`https://aus.usealloy.ai/mcp`,
+   Streamable HTTP + OAuth). The web app is its own MCP client (`app/alloy_mcp.py`, Python `mcp` SDK):
+   **Connect Alloy** in the panel registers the app with Alloy's OAuth server and opens the sign-in page;
+   Alloy redirects back to `/api/alloy/mcp/callback`. Tokens are kept in `runs/.alloy_mcp/oauth.json`
+   (gitignored, mode 0600) and refreshed by the SDK. **Investigate with Alloy** sends the run's brief to
+   the `alloy_request` tool (its argument is read from the tool's live input schema) and stores the reply
+   with the run. The upload still uses the API key, because the MCP server has no upload tool. Without the
+   connection, paste the brief into Alloy by hand and paste the answer back, or post it with
+   `tools/alloy_investigation.py post RUN_ID answer.md`. The answer's JSON block (failure time, causes,
+   evidence, controller changes, experiments, report link) is shown in the panel.
+4. **Local analysis.** Next to Alloy's answer, the panel shows Terrain Trials' own analysis of the same
+   telemetry, labelled as such, with plots zoomed to each evidence window.
+5. **Retest and compare.** "Apply & rerun" submits the same spec with the chosen controller
+   (`controller_json`) as a new Antioch run linked to the original. The panel then compares the two runs:
+   fall, time to fall, course completion, furthest x, speed tracking, lateral offset, heading drift, tilt and
+   clearance.
+
+## Run records
+
+
 
 `runs/<run_id>/run.json` (`"schema": "terrain-trials.run/v1"`) contains:
 
@@ -119,8 +158,12 @@ on them are expected results, not bugs.
 - the Antioch `scenario_run_id`, `invocation_id`, session, phase, outcome and timestamps;
 - the checks, the results (fall event, progress, tilt, clearance and more), the artifact paths, and a status log.
 
-`artifacts/telemetry.json` (`terrain-trials.telemetry/v1`) stores columns at 50 Hz:
-`t, x, y, z, vx, vy, vz, speed, roll_deg, pitch_deg, yaw_deg, tilt_deg, terrain_z, clearance,
-cmd_vx, cmd_vy, cmd_wz, phase`, together with events and the spec. `runs/index.jsonl` holds one
+`artifacts/telemetry.json` (`terrain-trials.telemetry/v2`) stores columns at 50 Hz:
+`t, x, y, z, vx, vy, vz, speed, wx, wy, wz, roll_deg, pitch_deg, yaw_deg, tilt_deg, terrain_z, clearance,
+cmd_vx, cmd_vy, cmd_wz` (sent to the policy), `sched_vx, sched_vy, sched_wz` (from the spec),
+`heading_err, lateral_err, speed_scale, surface_feature, surface_kind, surface_part, surface_friction, phase`,
+plus `joints` (names, position, velocity, effort per sample), `contacts` (when measured), events, checks, the
+spec and the controller. Runs recorded before v2 lack the added columns; the analysis and the MCAP export
+handle both. `run.json` also stores `controller`, `retest_of` and `alloy` (upload result, investigations). `runs/index.jsonl` holds one
 summary line per finished run. Antioch keeps its own copy of each run, so you can always fetch it
 again with `antioch scenario show/download <scenario_run_id>`.

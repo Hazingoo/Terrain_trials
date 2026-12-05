@@ -10,8 +10,13 @@ controller is retrained or re-implemented. What this scenario adds:
 * the environment: ramps, stairs, boxes (static or loose), friction patches and rough ground from
   ``terrain_spec.primitives`` as static colliders with their own physics materials;
 * a velocity-command schedule instead of a constant command;
-* telemetry at 50 Hz (position, velocity, roll/pitch/yaw, tilt, clearance above the terrain under
-  the feet, command) saved as ``telemetry.json``, plus fall events and pass/fail checks;
+* telemetry at 50 Hz (position, linear/angular velocity, roll/pitch/yaw, tilt, clearance above the
+  terrain under the feet, scheduled and applied command, the 12 joint positions/velocities/efforts,
+  per-foot contact forces where the contact sensors report, and the surface under the robot) saved as
+  ``telemetry.json`` (schema v2) and ``telemetry.mcap``, plus fall events and pass/fail checks;
+* an optional command-level controller (``controller.py``: heading hold, lateral line hold, speed
+  scaling, tilt slowdown) between the command schedule and the unchanged policy. Its default is the
+  identity, so runs without ``controller_json`` behave exactly as before;
 * an MP4 of the chase camera (``run.record_video``) and PNG snapshots.
 
     antioch scenario run terrain_trial                       # flat-ground control
@@ -23,9 +28,14 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
+import time
 from typing import Literal
 
 import antioch
+import controller as ctl
+import telemetry_mcap as tm
 import terrain_spec as ts
 
 logger = antioch.Logger("terrain")
@@ -134,6 +144,7 @@ def _build_environment(stage, spec, logger, binding: str = "physics"):
 SPEC_PARAM = antioch.param(ts.preset_json("flat"), description="EnvironmentSpec JSON (see scenarios/terrain_spec.py)")
 LABEL_PARAM = antioch.param("", description="Free-form label from the web app (its local run id)")
 BINDING_PARAM = antioch.param("physics", description="Terrain material binding purpose: 'physics' or 'all' (diagnostic)")
+CONTROLLER_PARAM = antioch.param("{}", description="ControllerConfig JSON (see scenarios/controller.py); {} = plain scheduled command")
 
 
 @antioch.scenario(tags=["terrain"], config=CONFIG, cases=_CASES)
@@ -142,9 +153,10 @@ def terrain_trial(
     spec_json: str = SPEC_PARAM,
     run_label: str = LABEL_PARAM,
     material_binding: Literal["physics", "all"] = BINDING_PARAM,
+    controller_json: str = CONTROLLER_PARAM,
 ) -> None:
     """Walk the pretrained Go2 through a spec-defined environment and judge the attempt (Newton, as unitree_walk)."""
-    _trial(run, spec_json, run_label, material_binding, "newton")
+    _trial(run, spec_json, run_label, material_binding, "newton", controller_json)
 
 
 @antioch.scenario(tags=["terrain-physx"], config=CONFIG_PHYSX,
@@ -154,6 +166,7 @@ def terrain_trial_physx(
     spec_json: str = SPEC_PARAM,
     run_label: str = LABEL_PARAM,
     material_binding: Literal["physics", "all"] = BINDING_PARAM,
+    controller_json: str = CONTROLLER_PARAM,
 ) -> None:
     """The same trial on PhysX: the web app's default engine.
 
@@ -162,10 +175,66 @@ def terrain_trial_physx(
     1aeacef3 with an all-purpose binding). On PhysX the same iced ramp sends the Go2 sliding back
     ~5 m (run 2143d48b) while mu 1.0 is climbed (run ff1f8b59).
     """
-    _trial(run, spec_json, run_label, material_binding, "physx")
+    _trial(run, spec_json, run_label, material_binding, "physx", controller_json)
 
 
-def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: str) -> None:
+def _import_mcap() -> bool:
+    """The ``mcap`` writer is pure Python; install it to /tmp if the engine image lacks it."""
+    try:
+        import mcap  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    target = "/tmp/terrain_trials_pydeps"
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--target", target, "mcap>=1.2"],
+                       check=True, timeout=120, capture_output=True)
+        if target not in sys.path:
+            sys.path.insert(0, target)
+        import mcap  # noqa: F401
+        return True
+    except Exception as exc:
+        logger.warning(f"mcap unavailable on the engine ({exc}); the web app converts telemetry.json locally")
+        return False
+
+
+def _foot_contact_sensors(stage):
+    """One contact sensor per lower-leg rigid body (feet are collision geoms on the calf links).
+
+    Uses isaacsim.sensors.experimental.physics (PhysX contact reporting). Any failure leaves contacts
+    out of the telemetry instead of failing the run.
+    """
+    from pxr import Usd, UsdPhysics
+
+    try:
+        import omni.kit.app
+
+        mgr = omni.kit.app.get_app().get_extension_manager()
+        ext = "isaacsim.sensors.experimental.physics"
+        if not mgr.is_extension_enabled(ext):
+            mgr.set_extension_enabled_immediate(ext, True)
+        from isaacsim.sensors.experimental.physics import Contact, ContactSensor
+    except Exception as exc:
+        logger.warning(f"contact sensors unavailable: {exc}")
+        return []
+    bodies = {}
+    for prim in Usd.PrimRange(stage.GetPrimAtPath("/World/Go2")):
+        name = prim.GetName()
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI) and (name.endswith("_foot") or name.endswith("_calf")):
+            leg = name.rsplit("_", 1)[0]
+            if leg not in bodies or name.endswith("_foot"):
+                bodies[leg] = str(prim.GetPath())
+    sensors = []
+    for leg in sorted(bodies):
+        try:
+            sensors.append((leg, ContactSensor(Contact.create(bodies[leg] + "/foot_contact", min_threshold=0.1, max_threshold=100000.0))))
+        except Exception as exc:
+            logger.warning(f"contact sensor on {bodies[leg]} failed: {exc}")
+    logger.info(f"foot contact sensors: {[leg for leg, _ in sensors]} on {sorted(bodies.values())}")
+    return sensors
+
+
+def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: str, controller_json: str = "{}") -> None:
     import isaacsim.core.experimental.utils.stage as stage_utils
     import numpy as np
     from isaacsim.core.simulation_manager import SimulationManager
@@ -181,6 +250,8 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
 
     spec = ts.parse(spec_json)
     derived = ts.derive(spec)
+    cfg = ctl.parse(controller_json)
+    logger.info("controller json: " + cfg.model_dump_json())
     goal = derived["goal_x"]
     logger.info(f"spec '{spec.name}' ({derived['spec_hash']}): {len(spec.features)} features, goal x={goal}")
     # Logger.value would hand a nested dict to Rerun, which raises; log the spec as one JSON line.
@@ -220,6 +291,7 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
     _build_environment(stage, spec, logger, material_binding)
 
     go2 = Go2FlatTerrainPolicy(prim_path="/World/Go2", position=[0.0, 0.0, 0.50])
+    contact_sensors = _foot_contact_sensors(stage) if engine == "physx" else []
     world.reset()
 
     import torch
@@ -246,6 +318,68 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
         p = pos.numpy().reshape(-1)[:3].astype(float)
         q = [float(v) for v in quat.numpy().reshape(-1)[:4]]  # WXYZ
         return p, _pose_metrics(p, q)
+
+    joint_names = list(go2.robot.dof_names)
+    joints = {"names": joint_names, "position": [], "velocity": [], "effort": [],
+              "units": "rad, rad/s; effort = PhysX projected joint force (N*m), the active joint torque the drives produced"}
+    try:  # calf links: their incoming (knee) joint force carries the foot's ground load
+        calf_names = [n for n in go2.robot.link_names if n.endswith("_calf")]
+        calf_idx = go2.robot.get_link_indices(calf_names) if calf_names else None
+    except Exception as exc:
+        calf_names, calf_idx = [], None
+        logger.warning(f"calf links unavailable: {exc}")
+    leg_load = {"names": [n.replace("_calf", "") for n in calf_names], "force_n": [],
+                "note": "magnitude of each calf link's incoming (knee) joint force from PhysX; a proxy for foot load, not a contact sensor"}
+    contacts = {"names": [leg for leg, _ in contact_sensors], "force": [], "in_contact": [], "valid_samples": 0}
+    angular = {"ok": True}
+
+    def sample_robot():
+        """Joint states, foot contacts and the world-frame angular velocity for one telemetry row."""
+        rnd = lambda a: [round(float(v), 4) for v in a]  # noqa: E731
+        if joints is not None:
+            try:
+                q = rnd(go2.robot.get_dof_positions().numpy().reshape(-1))
+                qd = rnd(go2.robot.get_dof_velocities().numpy().reshape(-1))
+            except Exception as exc:  # keep the run; drop joint telemetry
+                logger.warning(f"joint states unavailable: {exc}")
+                joints["position"], joints["velocity"], joints["effort"] = [], [], []
+                joints["disabled"] = str(exc)
+            else:
+                if "disabled" not in joints:
+                    joints["position"].append(q)
+                    joints["velocity"].append(qd)
+                    try:
+                        joints["effort"].append(rnd(go2.robot.get_dof_projected_joint_forces().numpy().reshape(-1)))
+                    except Exception:
+                        joints["effort"].append(None)
+        if calf_idx is not None and leg_load is not None:
+            try:
+                f, _ = go2.robot.get_link_incoming_joint_force(link_indices=calf_idx)
+                arr = f.numpy().reshape(-1, 3)
+                leg_load["force_n"].append([round(float((r * r).sum() ** 0.5), 2) for r in arr])
+            except Exception as exc:
+                logger.warning(f"leg load unavailable: {exc}")
+                leg_load["force_n"] = []
+                leg_load["disabled"] = str(exc)
+        if contact_sensors:
+            forces, flags = [], []
+            for _, sensor in contact_sensors:
+                r = sensor.get_sensor_reading()
+                ok = bool(getattr(r, "is_valid", False))
+                contacts["valid_samples"] += int(ok)
+                forces.append(round(float(r.value), 3) if ok else 0.0)
+                flags.append(bool(r.in_contact) if ok else False)
+            contacts["force"].append(forces)
+            contacts["in_contact"].append(flags)
+        w = (0.0, 0.0, 0.0)
+        if angular["ok"]:
+            try:
+                _, ang = go2.robot.get_velocities()
+                w = tuple(float(v) for v in ang.numpy().reshape(-1)[:3])
+            except Exception as exc:
+                angular["ok"] = False
+                logger.warning(f"angular velocity unavailable: {exc}")
+        return w
 
     def chase_camera(target) -> None:
         tz = ts.terrain_height(spec, float(target[0]), float(target[1]))
@@ -287,20 +421,36 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
         logger.warning(f"video recording unavailable: {exc}")
 
     telemetry = {k: [] for k in ("t", "x", "y", "z", "vx", "vy", "vz", "speed", "roll_deg", "pitch_deg", "yaw_deg",
-                                 "tilt_deg", "terrain_z", "clearance", "cmd_vx", "cmd_vy", "cmd_wz", "phase")}
+                                 "tilt_deg", "terrain_z", "clearance", "cmd_vx", "cmd_vy", "cmd_wz", "phase",
+                                 "wx", "wy", "wz", "sched_vx", "sched_vy", "sched_wz", "heading_err", "lateral_err", "speed_scale",
+                                 "surface_feature", "surface_kind", "surface_part", "surface_friction")}
     events: list[dict] = []
+    checks: list[dict] = []
 
-    def record(t, p, v, rpy_tilt, terrain_z, cmd, phase):
+    def check(criterion: str, passed: bool, detail: str) -> None:
+        run.check(criterion, passed, detail=detail)
+        checks.append({"criterion": criterion, "passed": bool(passed), "detail": detail})
+
+    def record(t, p, v, rpy_tilt, terrain_z, cmd, phase, sched=None, info=None):
         roll, pitch, yaw, tilt = rpy_tilt
+        w = sample_robot()
+        surf = ts.surface_at(spec, float(p[0]), float(p[1]))
+        sched = sched or cmd
+        info = info or {}
         row = {"t": t, "x": p[0], "y": p[1], "z": p[2], "vx": v[0], "vy": v[1], "vz": v[2], "speed": math.hypot(v[0], v[1]),
                "roll_deg": math.degrees(roll), "pitch_deg": math.degrees(pitch), "yaw_deg": math.degrees(yaw), "tilt_deg": tilt,
-               "terrain_z": terrain_z, "clearance": p[2] - terrain_z, "cmd_vx": cmd[0], "cmd_vy": cmd[1], "cmd_wz": cmd[2], "phase": phase}
+               "terrain_z": terrain_z, "clearance": p[2] - terrain_z, "cmd_vx": cmd[0], "cmd_vy": cmd[1], "cmd_wz": cmd[2], "phase": phase,
+               "wx": w[0], "wy": w[1], "wz": w[2], "sched_vx": sched[0], "sched_vy": sched[1], "sched_wz": sched[2],
+               "heading_err": info.get("heading_err", 0.0), "lateral_err": info.get("lateral_err", 0.0),
+               "speed_scale": info.get("speed_scale", 1.0), "surface_feature": surf["feature"], "surface_kind": surf["kind"],
+               "surface_part": surf["part"], "surface_friction": surf["friction"]}
         for k, val in row.items():
-            telemetry[k].append(round(float(val), 4) if not isinstance(val, str) else val)
+            telemetry[k].append(val if isinstance(val, (str, int)) or val is None else round(float(val), 4))
         return row
 
     try:
         # ── Settle under zero command (as unitree_walk) ─────────────────────
+        start_unix_ns = time.time_ns()
         p0, m0 = base_state()
         chase_camera(p0)
         prev_p = p0
@@ -314,8 +464,8 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
             record(sim_t, p, v, m, _feet_terrain(spec, p[0], p[1], m[2]), (0.0, 0.0, 0.0), "settle")
         settle_p, (_, _, settle_yaw, settle_tilt) = base_state()
         settle_clear = float(settle_p[2]) - _feet_terrain(spec, settle_p[0], settle_p[1], settle_yaw)
-        run.check("settled upright", settle_clear > 0.20 and settle_tilt < 15.0,
-                  detail=f"clearance {settle_clear:.3f} m > 0.20 m, tilt {settle_tilt:.1f}° < 15.0°")
+        check("settled upright", settle_clear > 0.20 and settle_tilt < 15.0,
+              f"clearance {settle_clear:.3f} m > 0.20 m, tilt {settle_tilt:.1f}° < 15.0°")
         snapshot("settled")
 
         # ── Walk ────────────────────────────────────────────────────────────
@@ -326,15 +476,20 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
         violation_since = None
         goal_t = None
         stop_at = None
+        shaper = ctl.CommandShaper(cfg, float(settle_p[0]), float(settle_p[1]), settle_yaw)
+        cur_p, cur_yaw, cur_tilt = settle_p, settle_yaw, settle_tilt
+        max_lat = 0.0
         steps = int(spec.duration_s / RENDER_DT)
         for i in range(steps):
             t_walk = i * RENDER_DT
             ramp = min(1.0, t_walk / RAMP_S) if RAMP_S > 0 else 1.0
-            cvx, cvy, cwz = ts.command_at(spec, t_walk)
+            svx, svy, swz = ts.command_at(spec, t_walk)
             if t_walk < RAMP_S:
-                cvx, cvy, cwz = cvx * ramp, cvy * ramp, cwz * ramp
+                svx, svy, swz = svx * ramp, svy * ramp, swz * ramp
+            cvx, cvy, cwz, info = shaper.step(RENDER_DT, (svx, svy, swz), float(cur_p[0]), float(cur_p[1]), cur_yaw, cur_tilt)
             if fall is not None:
                 cvx = cvy = cwz = 0.0
+                svx = svy = swz = 0.0
             command[0], command[1], command[2] = cvx, cvy, cwz
             world.step(render=True)
             sim_t += RENDER_DT
@@ -342,7 +497,10 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
             roll, pitch, yaw, tilt = m
             v = (p - prev_p) / RENDER_DT
             terrain_z = _feet_terrain(spec, p[0], p[1], yaw)
-            row = record(sim_t, p, v, m, terrain_z, (cvx, cvy, cwz), "walk" if fall is None else "fallen")
+            row = record(sim_t, p, v, m, terrain_z, (cvx, cvy, cwz), "walk" if fall is None else "fallen", (svx, svy, swz), info)
+            cur_p, cur_yaw, cur_tilt = p, yaw, tilt
+            if fall is None:
+                max_lat = max(max_lat, abs(info["lateral_err"]))
             path_m += float(np.linalg.norm((p - prev_p)[:2]))
             dyaw = yaw - prev_yaw
             total_yaw += math.atan2(math.sin(dyaw), math.cos(dyaw))
@@ -421,31 +579,64 @@ def _trial(run, spec_json: str, run_label: str, material_binding: str, engine: s
         "collider_count": derived["collider_count"],
         "physics": {"engine": engine, "material_binding": material_binding, "physics_dt": PHYSICS_DT, "render_dt": RENDER_DT},
         "policy": "isaacsim.robot.policy.examples Go2FlatTerrainPolicy (pretrained, unmodified)",
+        "controller": cfg.model_dump(mode="json"),
+        "max_lateral_offset_m": round(max_lat, 3),
+        "telemetry_signals": {"joints": len(joint_names), "contact_sensors": len(contact_sensors),
+                              "contact_valid_samples": contacts["valid_samples"], "angular_velocity": angular["ok"]},
     }
+    # A signal that never left zero is not a measurement: leave it out (and say so) instead of recording zeros.
+    omitted = {}
+    if joints["effort"] and (any(e is None for e in joints["effort"]) or not any(any(abs(v) > 1e-6 for v in e) for e in joints["effort"])):
+        joints["effort"] = None
+        omitted["joint_effort"] = "projected joint forces unavailable or all zero"
+    if contacts["valid_samples"] and not any(any(v > 0 for v in r) for r in contacts["force"]):
+        omitted["foot_contacts"] = f"{len(contact_sensors)} contact sensors reported no contact in {contacts['valid_samples']} readings"
+        contacts["valid_samples"] = 0
+    if "disabled" in leg_load or not leg_load["force_n"] or not any(any(v > 0 for v in r) for r in leg_load["force_n"]):
+        omitted["leg_load"] = leg_load.get("disabled", "calf incoming joint forces unavailable or all zero")
+        leg_load = None
+    if omitted:
+        logger.warning(f"telemetry signals omitted: {omitted}")
+    results["telemetry_signals"].update({"omitted": omitted, "leg_load": leg_load is not None})
     run.add_results(results)
 
+    # ── Checks (the verdict) ────────────────────────────────────────────────
+    check("did not fall", fall is None,
+          "no fall" if fall is None else f"fell at t={fall['walk_t']:.2f} s, x={fall['x']:.2f} m ({fall['reason']})")
+    check("stayed upright", max_tilt <= spec.success.max_tilt_deg,
+          f"max tilt {max_tilt:.1f}° <= {spec.success.max_tilt_deg:.0f}° (before any fall)")
+    if goal is not None:
+        check("reached the goal", goal_t is not None,
+              f"reached x={goal:.2f} m at t={goal_t:.2f} s" if goal_t is not None else f"furthest x={max_x:.2f} m of {goal:.2f} m")
+    else:
+        expected = abs(ts.reachable_x(spec))
+        check("kept moving", path_m >= 0.3 * max(expected, 1.0), f"path {path_m:.2f} m >= {0.3 * max(expected, 1.0):.2f} m")
+
+    # ── Telemetry artifacts: JSON (web app) and MCAP (Alloy) ────────────────
+    payload = {"schema": "terrain-trials.telemetry/v2", "rate_hz": 1.0 / RENDER_DT, "settle_s": SETTLE_S,
+               "start_unix_ns": start_unix_ns, "spec": spec.model_dump(mode="json"),
+               "derived": {k: v for k, v in derived.items() if k != "primitives"}, "controller": cfg.model_dump(mode="json"),
+               "events": events, "results": results, "checks": checks, "columns": telemetry,
+               "joints": joints if joints["position"] else None,
+               "contacts": contacts if contacts["valid_samples"] > 0 else None,
+               "leg_load": leg_load, "omitted": omitted,
+               "notes": {"wx_wy_wz": "world frame, rad/s", "cmd_*": "command sent to the policy (after the controller)",
+                         "sched_*": "scheduled command (spec), before the controller", "contacts": "IsaacContactSensor per calf link, N"}}
     try:
-        payload = {"schema": "terrain-trials.telemetry/v1", "rate_hz": 1.0 / RENDER_DT, "settle_s": SETTLE_S,
-                   "spec": spec.model_dump(mode="json"), "derived": {k: v for k, v in derived.items() if k != "primitives"},
-                   "events": events, "results": results, "columns": telemetry}
         with open("/tmp/telemetry.json", "w") as fh:
             json.dump(payload, fh, separators=(",", ":"))
         run.add_artifact("/tmp/telemetry.json", name="telemetry.json", content_type="application/json",
-                         description="50 Hz base pose, velocity, tilt, clearance and command, with events")
+                         description="50 Hz base pose, velocities, tilt, clearance, commands, joints, contacts, surface, events")
         with open("/tmp/spec.json", "w") as fh:
             json.dump(spec.model_dump(mode="json"), fh, indent=2)
         run.add_artifact("/tmp/spec.json", name="spec.json", content_type="application/json", description="The environment spec this run built")
     except Exception as exc:
         logger.error(f"could not store telemetry artifact: {exc}")
-
-    # ── Checks (the verdict) ────────────────────────────────────────────────
-    run.check("did not fall", fall is None,
-              detail="no fall" if fall is None else f"fell at t={fall['walk_t']:.2f} s, x={fall['x']:.2f} m ({fall['reason']})")
-    run.check("stayed upright", max_tilt <= spec.success.max_tilt_deg,
-              detail=f"max tilt {max_tilt:.1f}° <= {spec.success.max_tilt_deg:.0f}° (before any fall)")
-    if goal is not None:
-        run.check("reached the goal", goal_t is not None,
-                  detail=f"reached x={goal:.2f} m at t={goal_t:.2f} s" if goal_t is not None else f"furthest x={max_x:.2f} m of {goal:.2f} m")
-    else:
-        expected = abs(ts.reachable_x(spec))
-        run.check("kept moving", path_m >= 0.3 * max(expected, 1.0), detail=f"path {path_m:.2f} m >= {0.3 * max(expected, 1.0):.2f} m")
+    if _import_mcap():
+        try:
+            counts = tm.write_mcap(payload, "/tmp/telemetry.mcap")
+            run.add_artifact("/tmp/telemetry.mcap", name="telemetry.mcap", content_type="application/octet-stream",
+                             description="The same telemetry as MCAP (JSON messages with JSON Schemas) for Alloy")
+            logger.info(f"telemetry.mcap: {counts}")
+        except Exception as exc:
+            logger.error(f"could not write telemetry.mcap: {exc}")

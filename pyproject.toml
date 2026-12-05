@@ -10,6 +10,9 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "python-dotenv>=1.0",
+    "mcap>=1.7.0",
+    "alloy-sdk>=0.1.5",
+    "mcp>=2.3.0",
 ]
 
 [tool.uv]

@@ -334,17 +334,20 @@ async function showRun(runId) {
   const video = $("#video");
   if (art["video.mp4"]) { if (!video.src.endsWith(url("video.mp4"))) { video.src = url("video.mp4"); video.poster = art["video.jpg"] ? url("video.jpg") : ""; } video.classList.remove("hidden"); }
   else { video.removeAttribute("src"); video.classList.add("hidden"); }
-  $("#snapshots").replaceChildren(...["overview.png", "settled.png", "mid_walk.png", "fall.png", "end.png", "video.sheet.jpg"].filter((n) => art[n])
+  $("#snapshots").replaceChildren(...["overview.png", "settled.png", "mid_walk.png", "fall.png", "end.png"].filter((n) => art[n])
     .map((n) => el("figure", {}, el("a", { href: url(n), target: "_blank" }, el("img", { src: url(n), loading: "lazy" })), el("figcaption", {}, n))));
   $("#link-json").href = `/api/runs/${rec.run_id}`;
   $("#link-telemetry").href = art["telemetry.json"] ? url("telemetry.json") : "#";
   $("#link-telemetry").classList.toggle("hidden", !art["telemetry.json"]);
   $("#charts").replaceChildren();
   drawEnvironment(rec.derived_primitives, rec.derived?.goal_x);
+  let tel = null;
   if (art["telemetry.json"]) {
-    const tel = await fetch(url("telemetry.json")).then((x) => x.json());
+    tel = await fetch(url("telemetry.json")).then((x) => x.json());
     drawRun(tel, r.fall); drawCharts(tel, rec);
   } else drawRun(null);
+  if (done && rec.status === "completed" && tel) renderDebug(rec, tel).catch((e) => console.warn("debug panel", e));
+  else $("#debug-card").classList.add("hidden");
   if (!done) pollTimer = setTimeout(() => showRun(runId), 3000); else refreshHistory();
 }
 
@@ -375,12 +378,253 @@ function drawCharts(tel, rec) {
   );
 }
 
+// ── Alloy debugging panel ──────────────────────────────────────────────────
+let alloyStatus = null;
+const kvs = (o) => Object.entries(o || {}).filter(([k, v]) => k !== "label" && v !== null && v !== "").map(([k, v]) => el("span", { class: "kv" }, `${k} ${v}`));
+const sliceWin = (c, w) => { const idx = []; for (let i = 0; i < c.t.length; i++) if (c.t[i] >= w.t_from && c.t[i] <= w.t_to) idx.push(i); return idx; };
+
+function evidenceCharts(tel, rec, an, win) {
+  const c = tel.columns, idx = sliceWin(c, win), pick = (a) => idx.map((i) => a[i]);
+  if (idx.length < 2) return [];
+  const t = pick(c.t), fallT = rec.results?.fall?.t ?? null, out = [];
+  const i0 = c.phase.indexOf("walk");
+  const lat = c.lateral_err && c.lateral_err.some((v) => Math.abs(v) > 1e-9) ? c.lateral_err : c.y.map((y) => y - c.y[Math.max(0, i0)]);
+  const edges = [];
+  const lf = an.failure?.last_feature ?? an.failure?.surface?.feature;
+  if (lf !== null && lf !== undefined && rec.spec.features[lf]?.width_m) { const f = rec.spec.features[lf]; edges.push({ y: f.center_y + f.width_m / 2, color: "#d98c40" }, { y: f.center_y - f.width_m / 2, color: "#d98c40" }); }
+  out.push(chart("lateral position: y (m) · feature edges", t, [{ name: "y", y: pick(c.y), color: "#b48cff" }, { name: "lateral offset", y: pick(lat), color: "#5b9dff", dash: true }], { thresholds: edges, markX: fallT }));
+  const sv = c.sched_vx || c.cmd_vx;
+  out.push(chart("forward speed vs command (m/s)", t, [{ name: "vx", y: pick(c.vx), color: "#5b9dff" }, { name: "scheduled vx", y: pick(sv), color: "#8b98a8", dash: true },
+    ...(c.sched_vx ? [{ name: "sent vx", y: pick(c.cmd_vx), color: "#39d98a", dash: true }] : [])], { markX: fallT }));
+  out.push(chart("body attitude (deg)", t, [{ name: "roll", y: pick(c.roll_deg), color: "#b48cff" }, { name: "pitch", y: pick(c.pitch_deg), color: "#d98c40" }, { name: "tilt", y: pick(c.tilt_deg), color: "#f2bf33" }],
+    { thresholds: [{ y: rec.spec.success.max_tilt_deg, color: "#ff4d6d" }], markX: fallT }));
+  const yaw0 = c.yaw_deg[Math.max(0, i0)];
+  out.push(chart("heading drift (deg)", t, [{ name: "yaw − start", y: pick(c.yaw_deg).map((v) => ((v - yaw0 + 540) % 360) - 180), color: "#5b9dff" }, ...(c.cmd_wz ? [{ name: "wz cmd ×57", y: pick(c.cmd_wz).map((v) => v * 57.3), color: "#8b98a8", dash: true }] : [])], { markX: fallT }));
+  if (c.surface_friction) out.push(chart("surface under the robot: friction μ · terrain z (m)", t, [{ name: "μ", y: pick(c.surface_friction), color: "#73bff2" }, { name: "terrain z", y: pick(c.terrain_z), color: "#80736a" }], { markX: fallT }));
+  if (tel.contacts?.force?.length) {
+    const cols = ["#5b9dff", "#b48cff", "#39d98a", "#f2bf33"];
+    out.push(chart("foot contact force (N)", t, tel.contacts.names.map((n, k) => ({ name: n, y: idx.map((i) => tel.contacts.force[i]?.[k] ?? 0), color: cols[k % 4] })), { markX: fallT }));
+  }
+  if (tel.leg_load?.force_n?.length) {
+    const cols = ["#5b9dff", "#b48cff", "#39d98a", "#f2bf33"];
+    out.push(chart("leg load: calf incoming joint force (N)", t, tel.leg_load.names.map((n, k) => ({ name: n, y: idx.map((i) => tel.leg_load.force_n[i]?.[k] ?? 0), color: cols[k % 4] })), { markX: fallT }));
+  }
+  if (tel.joints?.effort?.length) {
+    const knees = tel.joints.names.map((n, k) => [n, k]).filter(([n]) => /calf|knee/i.test(n));
+    const cols = ["#5b9dff", "#b48cff", "#39d98a", "#f2bf33"];
+    if (knees.length) out.push(chart("calf joint effort (N·m)", t, knees.map(([n, k], j) => ({ name: n.replace(/_joint$/, ""), y: idx.map((i) => tel.joints.effort[i]?.[k] ?? 0), color: cols[j % 4] })), { markX: fallT }));
+  }
+  return out;
+}
+
+async function retestWith(rec, controller, title, source) {
+  if (!confirm(`Rerun "${rec.spec.name}" on Antioch with the identical environment and controller:\n${JSON.stringify(controller)}`)) return;
+  try {
+    const nr = await api(`/api/runs/${rec.run_id}/retest`, { method: "POST", body: { controller, title, source } });
+    await showRun(nr.run_id); refreshHistory(); $("#result-card").scrollIntoView({ behavior: "smooth" });
+  } catch (e) { alert(e.message); }
+}
+
+function renderUpload(rec, an) {
+  const up = an.alloy?.upload, st = alloyStatus || {};
+  const box = $("#alloy-upload"); box.replaceChildren();
+  const line = (label, val) => el("div", {}, el("span", { class: "muted" }, label + " "), val);
+  if (up?.status === "uploaded" || up?.status === "already_uploaded") {
+    box.append(line("Telemetry in Alloy Storage:", el("span", { class: "mono" }, up.prefix || up.path)),
+      line("Files:", (up.files || []).map((f) => `${f.key.split("/").pop()} (${(f.size / 1024).toFixed(0)} KB)`).join(", ") || "—"),
+      line("MCAP:", up.mcap_origin === "antioch" ? "written by the scenario on Antioch" : "converted locally from Antioch's telemetry.json"),
+      line("Mission:", "none: SDK uploads did not appear as missions in this organisation (checked with Alloy's list_missions). Alloy's agent reads the file from Storage instead."));
+    if (up.verified_keys) box.append(line("Verified by listing:", `${up.verified_keys.length} object(s)`));
+  } else {
+    box.append(line("Alloy upload:", up ? `${up.status}${up.error ? " · " + up.error : ""}` : "not uploaded yet"));
+    if (!st.ready) box.append(el("div", { class: "muted" }, "Set ALLOY_API_KEY (Alloy → Data → API keys) and ALLOY_DATA_URL in .env, then restart the server."));
+  }
+  const btn = el("button", { class: "ghost small", onclick: async () => {
+    btn.disabled = true; btn.textContent = "uploading…";
+    try { await api(`/api/runs/${rec.run_id}/alloy/upload`, { method: "POST" }); } catch (e) { alert(e.message); }
+    renderDebug(viewingRun, null, true);
+  } }, up?.status === "uploaded" ? "Upload again" : "Upload to Alloy");
+  btn.disabled = !st.ready || up?.status === "uploaded" || up?.status === "already_uploaded";
+  box.append(el("div", { class: "row" }, btn));
+}
+
+// ── Alloy MCP: the app's own OAuth connection to Alloy's MCP server ────────
+let mcpPoll = null;
+function renderMCP(rec, st, job) {
+  const box = $("#alloy-mcp"); box.replaceChildren();
+  const line = (label, val) => el("div", {}, el("span", { class: "muted" }, label + " "), val);
+  clearTimeout(mcpPoll); mcpPoll = null;
+  const again = () => { mcpPoll = setTimeout(() => refreshMCP(rec), 2500); };
+  box.append(line("Alloy MCP:", el("span", { class: "mono" }, st.server)));
+  if (st.state === "awaiting_browser" && st.auth_url) {
+    box.append(line("Waiting for you to sign in to Alloy in the browser.", el("a", { href: st.auth_url, target: "_blank", style: "margin-left:0" }, "Open the Alloy sign-in ↗")));
+    again(); return;
+  }
+  if (st.state === "connecting") { box.append(el("div", { class: "step" }, "connecting…")); again(); return; }
+  if (!st.signed_in) {
+    if (st.error) box.append(el("div", { class: "muted" }, "✕ " + st.error));
+    box.append(el("div", { class: "muted" }, "Sign in once so this app can ask Alloy's investigation agent directly (OAuth in the browser, no API key). The telemetry upload above still uses the API key."));
+    const btn = el("button", { class: "primary small", onclick: () => connectAlloy(rec, btn) }, "Connect Alloy");
+    box.append(el("div", { class: "row" }, btn)); return;
+  }
+  box.append(line("Signed in:", `${st.tools.length} tools${st.tools_listed_at ? " (listed " + st.tools_listed_at.replace("T", " ").slice(0, 16) + ")" : ""}`),
+    el("div", { class: "tools mono" }, st.tools.join(" · ")));
+  if (st.error) box.append(el("div", { class: "muted" }, "last error: " + st.error));
+  if (job?.status === "running") {
+    const secs = Math.round((Date.now() - Date.parse(job.started_at)) / 1000);
+    box.append(el("div", { class: "step" }, `Alloy is investigating… ${job.step || ""} · ${secs} s`));
+    if (job.progress) box.append(el("div", { class: "small" }, "Alloy: " + job.progress));
+    again();
+  } else if (job?.status === "needs_confirmation") {
+    const c = job.confirmation || {};
+    box.append(el("div", { class: "step" }, "Alloy wants your approval before it continues:"),
+      el("div", { class: "small" }, job.message || ""),
+      el("pre", { class: "mono small", style: "white-space:pre-wrap" }, `${c.tool || "?"} ${JSON.stringify(c.arguments || {}, null, 1)}`));
+    const ok = el("button", { class: "primary small", onclick: async () => { ok.disabled = true; try { await api(`/api/runs/${rec.run_id}/alloy/confirm`, { method: "POST" }); } catch (e) { alert(e.message); } refreshMCP(rec); } }, "Approve this action");
+    box.append(el("div", { class: "row" }, ok));
+  } else if (job?.status === "error" || job?.status === "interrupted") {
+    box.append(el("div", { class: "muted" }, `✕ last investigation ${job.status}: ${job.error || ""}`));
+  } else if (job?.status === "done") {
+    box.append(el("div", { class: "muted" }, `Last investigation finished ${job.finished_at.replace("T", " ").slice(0, 16)} (saved below).`));
+  }
+  const go = el("button", { class: "primary small", onclick: async () => {
+    go.disabled = true;
+    try { await api(`/api/runs/${rec.run_id}/alloy/investigate`, { method: "POST" }); } catch (e) { alert(e.message); }
+    refreshMCP(rec);
+  } }, job?.status === "done" ? "Investigate again with Alloy" : "Investigate with Alloy");
+  go.disabled = job?.status === "running" || !st.request_tool;
+  const off = el("button", { class: "ghost small", onclick: async () => { await api("/api/alloy/mcp/disconnect", { method: "POST" }); refreshMCP(rec); } }, "Disconnect");
+  box.append(el("div", { class: "row" }, go, off));
+  if (!st.request_tool) box.append(el("div", { class: "muted" }, "Alloy's server did not list its ask_alloy tool, so the app cannot send the brief. Use the manual fallback below."));
+}
+
+async function refreshMCP(rec) {
+  if (viewingRun?.run_id !== rec.run_id) return;
+  const [st, r] = await Promise.all([api("/api/alloy/mcp"), api(`/api/runs/${rec.run_id}`)]);
+  if (viewingRun?.run_id !== rec.run_id) return;
+  const job = r.alloy?.mcp_job, prev = $("#alloy-mcp").dataset.job;
+  $("#alloy-mcp").dataset.job = job?.status || "";
+  if (prev === "running" && job?.status !== "running") return renderDebug(viewingRun, null, true);  // show the findings
+  renderMCP(rec, st, job);
+}
+
+async function connectAlloy(rec, btn) {
+  btn.disabled = true; btn.textContent = "connecting…";
+  const win = window.open("about:blank", "_blank");  // opened in the click so popup blockers allow it
+  try {
+    await api("/api/alloy/mcp/connect", { method: "POST" });
+    for (let i = 0; i < 40; i++) {
+      const st = await api("/api/alloy/mcp");
+      if (st.auth_url) { if (win) win.location = st.auth_url; break; }
+      if (st.signed_in || st.state === "error") { if (win) win.close(); break; }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  } catch (e) { if (win) win.close(); alert(e.message); }
+  refreshMCP(rec);
+}
+
+function renderFindings(rec, an) {
+  const invs = an.alloy?.investigations || [];
+  const box = $("#alloy-findings"); box.replaceChildren();
+  if (!invs.length) { box.append(el("p", { class: "muted small" }, "No Alloy investigation saved for this run yet.")); return; }
+  const inv = invs[invs.length - 1], p = inv.parsed || {};
+  const f = el("div", { class: "finding" }, el("h4", {}, `Alloy investigation · ${inv.received_at.replace("T", " ").slice(0, 16)} · ${inv.source}`));
+  if (inv.report_url) f.append(el("div", {}, el("a", { href: inv.report_url, target: "_blank", style: "margin-left:0" }, "Open the Alloy report ↗")));
+  const charts = (inv.mcp?.links || []).filter((u) => u !== inv.report_url && u.includes("/artifacts/"));
+  if (charts.length) f.append(el("div", { class: "small" }, "Alloy charts and evidence: ", ...charts.map((u, i) => el("a", { href: u, target: "_blank" }, `${u.includes("art_dl_") ? "download" : "chart " + (i + 1)} ↗`))));
+  if (p.failure_time_s !== undefined) f.append(el("div", { class: "small" }, `Failure at ${p.failure_time_s} s into the walk`));
+  if (p.summary) f.append(el("p", {}, p.summary));
+  for (const c of p.causes || []) f.append(el("div", { class: "cause" }, el("div", { class: "ttl" }, c.title || ""), el("div", { class: "d" }, c.detail || "")));
+  if ((p.evidence || []).length) f.append(el("div", { class: "evidence" }, ...(p.evidence || []).map((e) => el("div", { class: "ev" }, el("span", { class: "muted" }, "·"), el("span", { class: "sig" }, e.signal || ""), el("span", {}, e.observation || ""), el("span", { class: "tw" }, e.t_from !== undefined ? `${e.t_from}–${e.t_to} s` : "")))));
+  for (const ch of p.controller_changes || []) {
+    f.append(el("div", { class: "rec" }, el("div", { class: "ttl" }, ch.title || "controller change"), el("div", { class: "d" }, ch.rationale || ""), ...kvs(ch.controller),
+      ch.valid ? el("div", { class: "row" }, el("button", { class: "primary small", onclick: () => retestWith(rec, ch.controller, `Alloy: ${ch.title || "change"}`, "alloy") }, "Apply & rerun on Antioch")) : el("div", { class: "muted small" }, ch.error ? "not applicable: " + ch.error : "")));
+  }
+  for (const x of p.follow_up_experiments || []) f.append(el("div", { class: "small" }, `▸ ${x.title || ""}${x.rationale ? " — " + x.rationale : ""}`));
+  if (!inv.parsed) f.append(el("p", { class: "muted small" }, "No JSON block found in the answer; showing the text only."));
+  f.append(el("details", {}, el("summary", {}, "full answer"), el("pre", { class: "mono small", style: "white-space:pre-wrap" }, inv.text)));
+  box.append(f);
+}
+
+async function renderCompare(rec, an) {
+  const box = $("#dbg-compare"); box.replaceChildren();
+  let pair = null;
+  if (rec.retest_of?.run_id) pair = [rec.retest_of.run_id, rec.run_id];
+  else { const done = (an.retests || []).filter((r) => r.status === "completed"); if (done.length) pair = [rec.run_id, done[0].run_id]; }
+  if (!pair) return;
+  const cmp = await api(`/api/runs/${pair[0]}/compare/${pair[1]}`);
+  const fmtv = (v) => (v === null || v === undefined ? "—" : typeof v === "boolean" ? (v ? "yes" : "no") : typeof v === "number" ? +v.toFixed(3) : v);
+  const ctlTxt = (c) => (c && (c.label || Object.keys(c).some((k) => ["heading_kp", "lateral_kp"].includes(k) && c[k]))) ? (c.label || "custom") : "none";
+  box.append(el("h3", {}, "Original vs improved (same environment)"),
+    el("div", { class: "cmp-head" }, el("span", {}, `original ${pair[0]} · controller ${ctlTxt(cmp.original.controller)}`), el("span", {}, `improved ${pair[1]} · controller ${ctlTxt(cmp.improved.controller)}`)),
+    cmp.same_environment ? "" : el("div", { class: "warnings" }, el("div", {}, "⚠ the two runs used different environment specs")),
+    el("table", { class: "cmp" }, el("tr", {}, el("th", {}, "metric"), el("th", {}, "original"), el("th", {}, "improved"), el("th", {}, "Δ")),
+      ...cmp.rows.filter((r) => r.original !== null || r.improved !== null).map((r) => el("tr", {}, el("td", {}, r.label), el("td", {}, fmtv(r.original)), el("td", {}, fmtv(r.improved)),
+        el("td", { class: r.better === true ? "up" : r.better === false ? "down" : "" }, r.delta !== null ? (r.delta > 0 ? "+" : "") + fmtv(r.delta) : r.better === true ? "better" : r.better === false ? "worse" : "")))));
+  if (cmp.improved.status !== "completed") box.append(el("p", { class: "muted small" }, "The improved run is still running."));
+}
+
+async function renderDebug(rec, tel, keepOpen = false) {
+  const card = $("#debug-card");
+  let an;
+  try { an = await api(`/api/runs/${rec.run_id}/analysis`); } catch (e) { card.classList.add("hidden"); return; }
+  if (viewingRun?.run_id !== rec.run_id) return;
+  if (!tel) tel = await fetch(`/api/runs/${rec.run_id}/artifacts/telemetry.json`).then((x) => x.json());
+  if (!alloyStatus) alloyStatus = (await api("/api/status")).alloy;
+  card.classList.remove("hidden");
+  const st = alloyStatus;
+  $("#alloy-state").textContent = st.ready ? "Alloy SDK ready" : "Alloy not configured"; $("#alloy-state").className = `pill ${st.ready ? "ok" : "bad"}`;
+  $("#dbg-headline").textContent = an.headline; $("#dbg-headline").className = `dbg-headline ${an.failed ? "" : "pass"}`;
+  $("#dbg-timeline").replaceChildren(...an.timeline.map((e) => el("li", {}, el("span", { class: "tt" }, `${e.walk_t.toFixed(2)} s `), e.text)));
+  if (!an.timeline.length) $("#dbg-timeline").append(el("li", { class: "muted" }, "nothing notable"));
+  $("#dbg-causes").replaceChildren(...an.causes.map((c) => el("div", { class: "cause" }, el("div", { class: "ttl" }, c.title, el("span", { class: `conf ${c.confidence}` }, c.confidence)), el("div", { class: "d" }, c.detail),
+    el("div", { class: "small muted" }, "evidence: " + c.evidence.join(", ")))));
+  if (!an.causes.length) $("#dbg-causes").append(el("p", { class: "muted small" }, an.failed ? "No specific cause detected from the telemetry." : "—"));
+  const win = { ...an.window };
+  const drawWin = (w) => { $("#dbg-window").textContent = `sim time ${w.t_from.toFixed(1)}–${w.t_to.toFixed(1)} s (walk ${(w.t_from - (tel.settle_s || 1.5)).toFixed(1)}–${(w.t_to - (tel.settle_s || 1.5)).toFixed(1)} s)`; $("#dbg-charts").replaceChildren(...evidenceCharts(tel, rec, an, w)); };
+  $("#dbg-evidence").replaceChildren(...an.evidence.map((e) => {
+    const row = el("div", { class: "ev", title: "click to zoom the plots to this window" }, el("span", { class: "muted" }, e.id), el("span", { class: "sig" }, e.signal), el("span", {}, e.observation), el("span", { class: "tw" }, `${e.walk_t_from}–${e.walk_t_to} s`));
+    row.onclick = () => { document.querySelectorAll(".ev.active").forEach((x) => x.classList.remove("active")); row.classList.add("active"); drawWin({ t_from: Math.max(tel.columns.t[0], e.t_from - 1), t_to: Math.min(tel.columns.t.at(-1), e.t_to + 1) }); };
+    return row;
+  }));
+  drawWin(win);
+  $("#dbg-recs").replaceChildren(...an.recommendations.map((r) => el("div", { class: "rec" }, el("div", { class: "ttl" }, r.title), el("div", { class: "d" }, r.rationale), ...kvs(r.controller),
+    el("div", { class: "row" }, el("button", { class: "primary small", disabled: r.already_applied ? "" : null, onclick: () => retestWith(rec, r.controller, r.title, `analysis:${r.id}`) }, r.already_applied ? "already used in this run" : "Apply & rerun on Antioch")))));
+  if (!an.recommendations.length) $("#dbg-recs").append(el("p", { class: "muted small" }, "None: the run passed."));
+  $("#dbg-exps").replaceChildren(...an.experiments.map((x) => el("div", { class: "rec", style: "border-left-color:#5b9dff" }, el("div", { class: "ttl" }, x.title), el("div", { class: "d" }, x.rationale),
+    el("div", { class: "row" }, el("button", { class: "ghost small", onclick: () => { setSpec(x.spec, { prompt: rec.prompt, generation: rec.generation, parent: rec.run_id }); window.scrollTo({ top: 0, behavior: "smooth" }); } }, "Load into the editor")))));
+  if (!an.experiments.length) $("#dbg-exps").append(el("p", { class: "muted small" }, "—"));
+  renderUpload(rec, an); renderFindings(rec, an);
+  $("#alloy-mcp").dataset.job = an.alloy?.mcp_job?.status || ""; renderMCP(rec, an.alloy_mcp, an.alloy?.mcp_job);
+  const b = await api(`/api/runs/${rec.run_id}/alloy/brief`);
+  $("#alloy-brief").value = b.brief;
+  $("#link-mcap").href = b.mcap_url || "#"; $("#link-mcap").classList.toggle("hidden", !b.mcap_url);
+  $("#link-alloy-app").classList.toggle("hidden", !st.app_url); if (st.app_url) $("#link-alloy-app").href = st.app_url;
+  $("#alloy-manual-why").textContent = "If you'd rather not connect the app, paste this brief into Alloy (web chat, or an AI tool signed in to Alloy's MCP such as Claude Code), then paste the answer back here. A signed-in tool can also POST it to /api/runs/" + rec.run_id + "/alloy/investigation (tools/alloy_investigation.py).";
+  if (!keepOpen) $("#alloy-manual").open = false;
+  $("#dbg-source").textContent = an.source + ` · telemetry ${an.telemetry_schema}`;
+  renderCompare(rec, an).catch((e) => console.warn("compare", e));
+}
+
+$("#btn-copy-brief").onclick = async () => { await navigator.clipboard.writeText($("#alloy-brief").value).catch(() => { $("#alloy-brief").select(); document.execCommand("copy"); }); $("#btn-copy-brief").textContent = "copied ✓"; setTimeout(() => ($("#btn-copy-brief").textContent = "Copy brief"), 1500); };
+$("#btn-save-investigation").onclick = async () => {
+  if (!viewingRun) return;
+  const text = $("#alloy-answer").value.trim();
+  if (!text) { $("#alloy-save-status").textContent = "paste Alloy's answer first"; return; }
+  try {
+    const out = await api(`/api/runs/${viewingRun.run_id}/alloy/investigation`, { method: "POST", body: { text, report_url: $("#alloy-report-url").value.trim() || null } });
+    $("#alloy-save-status").textContent = out.parsed ? "saved ✓ (JSON block imported)" : "saved ✓ (no JSON block found; text only)";
+    $("#alloy-answer").value = ""; $("#alloy-report-url").value = "";
+    renderDebug(viewingRun, null, true);
+  } catch (e) { $("#alloy-save-status").textContent = "✕ " + e.message; }
+};
+
 async function refreshHistory() {
   const runs = await api("/api/runs");
   $("#history").replaceChildren(...(runs.length ? runs.map((r) => {
     const badge = r.status === "completed" ? r.verdict : r.status;
     return el("div", { class: "hist", onclick: () => showRun(r.run_id) },
-      el("div", {}, el("div", { class: "name" }, r.name || "(unnamed)"), el("div", { class: "sub" }, `${r.created_at.replace("T", " ").slice(0, 19)} · ${r.run_id}${r.parent_run_id ? " · from " + r.parent_run_id : ""}`)),
+      el("div", {}, el("div", { class: "name" }, r.name || "(unnamed)"), el("div", { class: "sub" }, `${r.created_at.replace("T", " ").slice(0, 19)} · ${r.run_id}${r.parent_run_id ? " · from " + r.parent_run_id : ""}${r.controller && r.controller !== "none" ? " · controller: " + r.controller : ""}${r.alloy === "uploaded" ? " · in Alloy" : ""}`)),
       el("span", { class: `badge ${badge}` }, badge + (r.fell ? " · fell" : "")));
   }) : [el("p", { class: "muted small" }, "No runs yet.")]));
 }
@@ -411,9 +655,12 @@ $("#btn-rerun").onclick = () => { if (viewingRun) { setSpec(viewingRun.spec, { p
   const want = new URLSearchParams(location.search).get("preset");
   setSpec(presets[want] || presets.flat);
   refreshHistory();
+  const runParam = new URLSearchParams(location.search).get("run");  // deep link: ?run=<run_id>
+  if (runParam) showRun(runParam).then(() => $("#result-card").scrollIntoView()).catch((e) => console.warn("run", e));
   api("/api/status").then((s) => {
     $("#pill-openai").textContent = s.openai ? `OpenAI · ${s.openai_model}` : "OpenAI key missing"; $("#pill-openai").className = `pill ${s.openai ? "ok" : "bad"}`;
     $("#pill-antioch").textContent = s.antioch ? "Antioch signed in" : "Antioch not signed in"; $("#pill-antioch").className = `pill ${s.antioch ? "ok" : "bad"}`;
     $("#pill-antioch").title = (s.antioch_detail || []).join("\n");
+    alloyStatus = s.alloy;
   });
 })();

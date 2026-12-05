@@ -322,6 +322,56 @@ def terrain_height(spec: EnvironmentSpec, x: float, y: float) -> float:
     return h
 
 
+def surface_at(spec: EnvironmentSpec, x: float, y: float) -> dict:
+    """The static surface at (x, y): which feature it belongs to, its friction and the robot-relevant part.
+
+    The top-most surface wins (the same rule terrain_height uses), with friction patches beating the
+    bare floor they sit on. Used for the environment telemetry and the failure analysis.
+    """
+    best = {"feature": None, "kind": "ground", "part": "floor", "friction": float(spec.ground.friction), "height_m": 0.0}
+    best_h = -1.0
+    for i, f in enumerate(spec.features):
+        h, part = None, None
+        if isinstance(f, Ramp) and abs(y - f.center_y) <= f.width_m / 2:
+            a = math.tan(math.radians(f.angle_deg))
+            x_top, x1 = f.start_x + f.length_m, f.start_x + f.length_m + f.top_length_m
+            if f.start_x <= x < x_top:
+                h, part = (x - f.start_x) * a, "incline"
+            elif x_top <= x < x1:
+                h, part = f.length_m * a, "top"
+            elif f.descend and x1 <= x < x1 + f.length_m:
+                h, part = f.length_m * a - (x - x1) * a, "decline"
+        elif isinstance(f, Stairs) and abs(y - f.center_y) <= f.width_m / 2 and x >= f.start_x:
+            x_land = f.start_x + f.step_count * f.step_depth_m
+            if x < x_land:
+                h, part = (int((x - f.start_x) // f.step_depth_m) + 1) * f.step_height_m, "steps up"
+            elif x < x_land + f.top_length_m:
+                h, part = f.step_count * f.step_height_m, "landing"
+            elif f.descend and x < x_land + f.top_length_m + (f.step_count - 1) * f.step_depth_m:
+                k = int((x - x_land - f.top_length_m) // f.step_depth_m)
+                h, part = (f.step_count - 1 - k) * f.step_height_m, "steps down"
+        elif isinstance(f, BoxObstacle) and not f.dynamic:
+            c, s = math.cos(math.radians(f.yaw_deg)), math.sin(math.radians(f.yaw_deg))
+            lx, ly = c * (x - f.x) + s * (y - f.y), -s * (x - f.x) + c * (y - f.y)
+            if abs(lx) <= f.size_x / 2 and abs(ly) <= f.size_y / 2:
+                h, part = f.size_z, "box top"
+        elif isinstance(f, FrictionPatch):
+            if f.start_x <= x <= f.start_x + f.length_m and abs(y - f.center_y) <= f.width_m / 2:
+                h, part = PATCH_THICKNESS, f.label
+        elif isinstance(f, RoughTerrain):
+            y0 = f.center_y - f.width_m / 2
+            if f.start_x <= x < f.start_x + f.length_m and y0 <= y < y0 + f.width_m:
+                nx, ny, hs = _rough_heights(f)
+                h = hs[min(nx - 1, int((x - f.start_x) / (f.length_m / nx)))][min(ny - 1, int((y - y0) / (f.width_m / ny)))]
+                part = "blocks"
+        if h is not None and h >= best_h:
+            best_h = h
+            mu = getattr(f, "friction", None)
+            best = {"feature": i, "kind": f.kind, "part": part, "friction": float(mu if mu is not None else spec.ground.friction),
+                    "height_m": round(float(h), 4)}
+    return best
+
+
 def course_end_x(spec: EnvironmentSpec) -> float:
     ends = [feature_extent_x(f)[1] for f in spec.features if not isinstance(f, BoxObstacle) or abs(f.y) < 1.5]
     return max(ends, default=0.0)

@@ -25,7 +25,9 @@ import threading
 import traceback
 from pathlib import Path
 
+from app import alloy
 from app.paths import ROOT, RUNS, ts
+import controller as ctl  # scenarios/controller.py (on sys.path via app.paths)
 
 RUN_SCHEMA = "terrain-trials.run/v1"
 # PhysX, not Newton: only PhysX applies the spec's surface friction (see terrain_trial_physx docstring).
@@ -34,6 +36,10 @@ TIMEOUT_S = 1200
 TERMINAL = {"completed"}
 
 _lock = threading.Lock()
+# antioch.Client discovers scenarios by importing the project's scenario files in this process; two
+# submissions discovering at once collide (one saw only unitree_walk). Submit one at a time; the runs
+# themselves still execute in parallel on Antioch.
+_submit_lock = threading.Lock()
 
 
 def _now() -> str:
@@ -69,7 +75,9 @@ def list_runs() -> list[dict]:
                 continue
             out.append({k: r.get(k) for k in ("run_id", "created_at", "status", "verdict", "prompt", "parent_run_id")}
                        | {"name": r["spec"].get("name"), "fell": (r.get("results") or {}).get("fell"),
-                          "scenario_run_id": (r.get("antioch") or {}).get("scenario_run_id")})
+                          "scenario_run_id": (r.get("antioch") or {}).get("scenario_run_id"), "spec_hash": r.get("spec_hash"),
+                          "controller": alloy.controller_label(r.get("controller")),
+                          "alloy": ((r.get("alloy") or {}).get("upload") or {}).get("status")})
     return sorted(out, key=lambda r: r["created_at"], reverse=True)
 
 
@@ -79,9 +87,11 @@ def _log(record: dict, msg: str) -> None:
         save(record)
 
 
-def create(spec_dict: dict, prompt: str | None = None, parent_run_id: str | None = None, generation: dict | None = None) -> dict:
+def create(spec_dict: dict, prompt: str | None = None, parent_run_id: str | None = None, generation: dict | None = None,
+           controller: dict | None = None, retest_of: dict | None = None) -> dict:
     spec = ts.parse(spec_dict)
     derived = ts.derive(spec)
+    cfg = ctl.parse(controller or {})
     run_id = dt.datetime.now().strftime("r%Y%m%d-%H%M%S-") + secrets.token_hex(2)
     record = {
         "schema": RUN_SCHEMA,
@@ -96,6 +106,8 @@ def create(spec_dict: dict, prompt: str | None = None, parent_run_id: str | None
         "spec": spec.model_dump(mode="json"),
         "spec_hash": derived["spec_hash"],
         "derived": {k: v for k, v in derived.items() if k != "primitives"},
+        "controller": cfg.model_dump(mode="json"),
+        "retest_of": retest_of,
         "antioch": {"scenario": SCENARIO, "project_root": str(ROOT)},
         "checks": [],
         "results": {},
@@ -131,11 +143,15 @@ def _execute(record: dict) -> None:
     import antioch
 
     spec_json = ts.canonical_json(ts.parse(record["spec"]))
+    params = {"spec_json": spec_json, "run_label": record["run_id"]}
+    cfg = ctl.parse(record.get("controller") or {})
+    if not cfg.is_identity():  # runs without a controller submit exactly the parameters they always did
+        params["controller_json"] = cfg.model_dump_json()
     try:
         with antioch.Client(project=ROOT) as client:
-            _log(record, "submitting to Antioch")
-            submission = client.scenario.run(SCENARIO, set={"spec_json": spec_json, "run_label": record["run_id"]},
-                                             stream=False, timeout=TIMEOUT_S)
+            _log(record, "submitting to Antioch" + ("" if cfg.is_identity() else f" with controller '{alloy.controller_label(record['controller'])}'"))
+            with _submit_lock:
+                submission = client.scenario.run(SCENARIO, set=params, stream=False, timeout=TIMEOUT_S)
             record["antioch"]["invocation_id"] = submission.invocation_id
             record["status"] = "queued"
             _log(record, f"accepted: invocation {submission.invocation_id}, runs {list(submission.scenario_run_ids)}")
@@ -190,6 +206,44 @@ def _follow(record: dict, client, submission) -> None:
                                    for f in transfer.files}
     record["status"] = "completed"
     _log(record, "artifacts saved")
+    _post_process(record)
+
+
+def _post_process(record: dict) -> None:
+    """MCAP for every run (Antioch's, or converted locally); upload failures to Alloy. Never fails the run."""
+    try:
+        found = alloy.ensure_mcap(record)
+        if found:
+            _log(record, f"MCAP ready ({'written on Antioch' if found[1] == 'antioch' else 'converted locally from telemetry.json'})")
+    except Exception as exc:
+        _log(record, f"MCAP export failed: {type(exc).__name__}: {exc}")
+        return
+    st = alloy.status()
+    if record.get("verdict") != "passed" and st["auto_upload"]:
+        if st["ready"]:
+            upload_to_alloy(record)
+        else:
+            with _lock:
+                record.setdefault("alloy", {})["upload"] = {"status": "not_configured", "at": _now(),
+                                                            "error": "set ALLOY_API_KEY and ALLOY_DATA_URL in .env to upload automatically"}
+            _log(record, "Alloy upload skipped: ALLOY_API_KEY / ALLOY_DATA_URL not set")
+
+
+def upload_to_alloy(record: dict) -> dict:
+    _log(record, "uploading MCAP + metadata to Alloy Storage")
+    entry = alloy.upload(record)
+    with _lock:
+        record.setdefault("alloy", {})["upload"] = entry
+    _log(record, f"Alloy upload: {entry['status']}" + (f" → {entry.get('prefix')}" if entry.get("prefix") else "") + (f" ({entry['error']})" if entry.get("error") else ""))
+    return entry
+
+
+def add_investigation(record: dict, text: str, report_url: str | None, source: str, extra: dict | None = None) -> dict:
+    entry = alloy.investigation_entry(text, report_url, source) | (extra or {})
+    with _lock:
+        record.setdefault("alloy", {}).setdefault("investigations", []).append(entry)
+    _log(record, f"Alloy investigation saved ({source}{', with report link' if entry['report_url'] else ''})")
+    return entry
 
 
 def _fail(record: dict, exc: Exception) -> None:  # surfaced in the UI, never replaced with fake results

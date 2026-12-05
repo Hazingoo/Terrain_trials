@@ -102,6 +102,38 @@
         </div>
       </div>
 
+      <div class="card hidden" id="debug-card">
+        <div class="row between"><h2>Alloy debugging</h2><span id="alloy-state" class="pill">Alloy …</span></div>
+        <div id="dbg-headline" class="dbg-headline"></div>
+        <div id="dbg-compare"></div>
+        <div class="dbg-cols">
+          <div><h3>Failure timeline</h3><ol id="dbg-timeline" class="timeline"></ol></div>
+          <div><h3>Causes</h3><div id="dbg-causes"></div></div>
+        </div>
+        <h3>Supporting telemetry <span class="muted small" id="dbg-window"></span></h3>
+        <div id="dbg-evidence" class="evidence"></div>
+        <div id="dbg-charts" class="charts"></div>
+        <h3>Recommended controller changes</h3>
+        <p class="muted small">Command-level corrections around the unchanged pretrained policy (no retraining). Applying one reruns the identical environment on Antioch.</p>
+        <div id="dbg-recs"></div>
+        <h3>Follow-up experiments</h3>
+        <div id="dbg-exps"></div>
+        <h3>Alloy investigation</h3>
+        <div id="alloy-upload" class="alloy-box"></div>
+        <div id="alloy-mcp" class="alloy-box"></div>
+        <div id="alloy-findings"></div>
+        <details id="alloy-manual"><summary>Manual fallback: brief + paste Alloy's answer back</summary>
+          <p class="muted small" id="alloy-manual-why"></p>
+          <div class="row"><button id="btn-copy-brief" class="ghost small">Copy brief</button><a id="link-mcap" class="small" target="_blank">download MCAP</a><a id="link-alloy-app" class="small hidden" target="_blank">open Alloy</a></div>
+          <textarea id="alloy-brief" rows="8" class="mono small" readonly></textarea>
+          <h3>Paste Alloy's answer</h3>
+          <textarea id="alloy-answer" rows="6" placeholder="Paste the full answer, including its JSON block"></textarea>
+          <input id="alloy-report-url" placeholder="Link to the Alloy report (https://…)">
+          <div class="row"><button id="btn-save-investigation" class="primary small">Save investigation</button><span id="alloy-save-status" class="muted small"></span></div>
+        </details>
+        <p class="muted small" id="dbg-source"></p>
+      </div>
+
       <div class="card">
         <div class="row between"><h2>Run history</h2><button id="btn-refresh" class="ghost small">refresh</button></div>
         <div id="history"></div>
